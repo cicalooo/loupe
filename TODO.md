@@ -4,7 +4,7 @@
 - [x] Overlay played KWin's open/close window animation (scale/fade effects). Now a layer-shell
       surface scoped `utility`: the only type KWin 6.8 scale/fade/glide/fadingpopups/slidingpopups all skip (`notification` still slid in).
 - [ ] Active screen only; no cross-monitor drag (CaptureWorkspace + one layer surface per output).
-- [ ] OCR language fixed to `eng`.
+- [x] OCR languages: `loupe ocr eng+deu` (default eng); install `tesseract-data-<lang>`.
 - [ ] Overlay input: no scroll or key repeat mapped (`src/layer.rs`).
 
 - [x] Overlay lag: `loupe daemon` (systemd user unit) keeps Wayland+EGL warm; hotkey to first frame ~55 ms (was 110-165 ms + launch).

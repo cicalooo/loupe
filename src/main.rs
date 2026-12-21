@@ -15,21 +15,28 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: loupe [region|annotate|ocr|pin|record|full|daemon]";
+const USAGE: &str = "usage: loupe [region|annotate|ocr [LANGS]|pin|record|full|daemon]\n  LANGS: tesseract languages, e.g. eng+deu (default: tesseract's, eng)";
 
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "region".into());
-    if !matches!(mode.as_str(), "region" | "annotate" | "ocr" | "pin" | "record" | "full" | "daemon") {
+    let langs = std::env::args().nth(2);
+    let valid_mode = matches!(mode.as_str(), "region" | "annotate" | "ocr" | "pin" | "record" | "full" | "daemon");
+    if !valid_mode || langs.as_deref().is_some_and(|l| mode != "ocr" || !valid_langs(l)) || std::env::args().nth(3).is_some() {
         eprintln!("{USAGE}");
         std::process::exit(2);
     }
-    if let Err(e) = run(&mode) {
+    if let Err(e) = run(&mode, langs.as_deref()) {
         eprintln!("loupe: {e}");
         std::process::exit(1);
     }
 }
 
-fn run(mode: &str) -> Res<()> {
+/// Tesseract language list like `eng` or `eng+deu+chi_sim`.
+fn valid_langs(l: &str) -> bool {
+    l.split('+').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+}
+
+fn run(mode: &str, langs: Option<&str>) -> Res<()> {
     if mode == "daemon" {
         return daemon::serve();
     }
@@ -57,7 +64,11 @@ fn run(mode: &str) -> Res<()> {
     if mode == "ocr" {
         let g = ocr_prep(&img);
         let png = encode_png(&g, g.width(), g.height(), ExtendedColorType::L8)?;
-        let text = pipe_through("tesseract", &["stdin", "stdout", "--dpi", "300"], &png)?;
+        let mut args = vec!["stdin", "stdout", "--dpi", "300"];
+        if let Some(l) = langs {
+            args.extend(["-l", l]);
+        }
+        let text = pipe_through("tesseract", &args, &png)?;
         let text = String::from_utf8_lossy(&text);
         let text = text.trim();
         if text.is_empty() {
@@ -177,6 +188,12 @@ mod tests {
         assert_eq!(pics(None), std::path::Path::new("/h/Pictures"));
         assert_eq!(pics(Some("XDG_PICTURES_DIR=\"rel\"")), std::path::Path::new("/h/Pictures"));
         assert_eq!(user_dir("/h", Some(f), "VIDEOS", "Videos"), std::path::Path::new("/h/Videos"));
+    }
+
+    #[test]
+    fn validates_tesseract_language_lists() {
+        assert!(["eng", "eng+deu", "chi_sim+eng"].iter().all(|l| valid_langs(l)));
+        assert!(!["", "eng+", "+eng", "eng deu", "../x", "eng;rm"].iter().any(|l| valid_langs(l)));
     }
 
     #[test]
