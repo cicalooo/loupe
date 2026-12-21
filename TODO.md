@@ -10,6 +10,7 @@
 
 ## Next
 - [x] M2 `loupe annotate`: arrow, box, numbered steps, pixelate, undo (Ctrl+Z), Enter/Ctrl+C to finish.
-- [ ] M2 follow-ups: text tool, colour/width picker, move/resize the selection after release.
+- [x] Text tool (T): click, type, Enter or click elsewhere commits, Esc drops it.
+- [ ] M2 follow-ups: colour/width picker, move/resize the selection after release.
 - M3 pin window, redaction presets.
 - M4 PipeWire clips.

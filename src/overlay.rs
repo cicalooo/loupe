@@ -21,6 +21,7 @@ enum Tool {
     Box,
     Number,
     Pixelate,
+    Text,
 }
 
 enum Mark {
@@ -28,6 +29,7 @@ enum Mark {
     Box(Rect),
     Number(Pos2, usize),
     Pixelate(Crop, Rect, TextureHandle), // pixel rect, the same rect in points, mosaic preview
+    Text(Pos2, String),
 }
 
 pub fn select(img: &RgbaImage, annotate: bool) -> Result<Option<Selection>, Box<dyn std::error::Error>> {
@@ -37,6 +39,7 @@ pub fn select(img: &RgbaImage, annotate: bool) -> Result<Option<Selection>, Box<
     let mut sel: Option<Rect> = None; // annotate: the confirmed selection, in points
     let (mut tool, mut marks, mut drag, mut toolbar) = (Tool::Arrow, Vec::<Mark>::new(), None::<Pos2>, Rect::NOTHING);
     let (mut finishing, mut result) = (false, None::<Crop>);
+    let mut typing: Option<(Pos2, String)> = None; // text mark being typed; owns the keyboard
 
     let pixels = layer::run(
         size,
@@ -59,7 +62,7 @@ pub fn select(img: &RgbaImage, annotate: bool) -> Result<Option<Selection>, Box<
                 let (x, y, w, h) = result.unwrap();
                 return if marks.iter().any(|m| !matches!(m, Mark::Pixelate(..))) { Step::Capture([x, y, w, h]) } else { Step::Done };
             }
-            if key(Key::Escape) {
+            if key(Key::Escape) && typing.take().is_none() {
                 result = None;
                 return Step::Done;
             }
@@ -96,13 +99,35 @@ pub fn select(img: &RgbaImage, annotate: bool) -> Result<Option<Selection>, Box<
             };
 
             // Annotating.
-            for (k, t) in [(Key::A, Tool::Arrow), (Key::B, Tool::Box), (Key::N, Tool::Number), (Key::P, Tool::Pixelate)] {
-                if key(k) && !ctrl {
-                    tool = t;
+            let commit = |typing: &mut Option<(Pos2, String)>, marks: &mut Vec<Mark>| {
+                if let Some((q, t)) = typing.take().filter(|(_, t)| !t.trim().is_empty()) {
+                    marks.push(Mark::Text(q, t));
                 }
+            };
+            let (mut undo, mut done) = (false, false);
+            if let Some((_, text)) = &mut typing {
+                for e in ui.input(|i| i.events.clone()) {
+                    match e {
+                        egui::Event::Text(t) => text.push_str(&t),
+                        egui::Event::Key { key: Key::Backspace, pressed: true, .. } => _ = text.pop(),
+                        _ => {}
+                    }
+                }
+                if key(Key::Enter) {
+                    commit(&mut typing, &mut marks);
+                }
+            } else {
+                for (k, t) in [(Key::A, Tool::Arrow), (Key::B, Tool::Box), (Key::N, Tool::Number), (Key::P, Tool::Pixelate), (Key::T, Tool::Text)] {
+                    if key(k) && !ctrl {
+                        tool = t;
+                    }
+                }
+                undo = ctrl && key(Key::Z);
+                done = key(Key::Enter) || (ctrl && key(Key::C));
             }
-            let mut undo = ctrl && key(Key::Z);
-            let mut done = key(Key::Enter) || (ctrl && key(Key::C));
+            if pressed {
+                commit(&mut typing, &mut marks); // clicking anywhere ends the text being typed
+            }
 
             let inside = |q: Pos2| s.contains(q) && !toolbar.contains(q);
             if pressed && now.is_some_and(inside) {
@@ -110,6 +135,8 @@ pub fn select(img: &RgbaImage, annotate: bool) -> Result<Option<Selection>, Box<
                 if tool == Tool::Number {
                     let n = marks.iter().filter(|m| matches!(m, Mark::Number(..))).count() + 1;
                     marks.push(Mark::Number(q, n));
+                } else if tool == Tool::Text {
+                    typing = Some((q, String::new()));
                 } else {
                     drag = Some(q);
                 }
@@ -152,6 +179,9 @@ pub fn select(img: &RgbaImage, annotate: bool) -> Result<Option<Selection>, Box<
                     _ => _ = p.rect_stroke(Rect::from_two_pos(a, b), 0., Stroke::new(1., Color32::WHITE), StrokeKind::Inside),
                 }
             }
+            if let Some((q, t)) = &typing {
+                draw(&p, &Mark::Text(*q, format!("{t}|")));
+            }
             p.rect_stroke(s, 0., border, StrokeKind::Outside);
 
             let below = s.left_bottom() + vec2(0., 8.);
@@ -166,6 +196,7 @@ pub fn select(img: &RgbaImage, annotate: bool) -> Result<Option<Selection>, Box<
                             ui.selectable_value(&mut tool, Tool::Box, "Box (B)");
                             ui.selectable_value(&mut tool, Tool::Number, "Number (N)");
                             ui.selectable_value(&mut tool, Tool::Pixelate, "Pixelate (P)");
+                            ui.selectable_value(&mut tool, Tool::Text, "Text (T)");
                             ui.separator();
                             undo |= ui.add_enabled(!marks.is_empty(), egui::Button::new("Undo (Ctrl+Z)")).clicked();
                             done |= ui.button("Copy & save (Enter)").clicked();
@@ -179,6 +210,7 @@ pub fn select(img: &RgbaImage, annotate: bool) -> Result<Option<Selection>, Box<
                 marks.pop();
             }
             if done {
+                commit(&mut typing, &mut marks);
                 result = to_px(s);
                 finishing = true;
                 ui.ctx().request_repaint(); // the next frame is the transparent readback
@@ -211,6 +243,13 @@ fn draw(p: &egui::Painter, m: &Mark) {
         Mark::Number(c, n) => {
             p.circle(c, 13., RED, Stroke::new(1.5, Color32::WHITE));
             p.text(c, Align2::CENTER_CENTER, n.to_string(), FontId::proportional(15.), Color32::WHITE);
+        }
+        Mark::Text(q, ref t) => {
+            // White halo keeps red text readable on any background.
+            for d in [vec2(-1., 0.), vec2(1., 0.), vec2(0., -1.), vec2(0., 1.)] {
+                p.text(q + d, Align2::LEFT_TOP, t, FontId::proportional(20.), Color32::WHITE);
+            }
+            p.text(q, Align2::LEFT_TOP, t, FontId::proportional(20.), RED);
         }
         Mark::Pixelate(..) => {}
     }
