@@ -8,7 +8,6 @@
 - [ ] Overlay input: no scroll or key repeat mapped (`src/layer.rs`).
 
 - [x] Overlay lag: `loupe daemon` (systemd user unit) keeps Wayland+EGL warm; hotkey to first frame ~55 ms (was 110-165 ms + launch).
-- [ ] Daemon: overlay stays up if the requesting client is killed (Esc still closes it).
 
 ## Next
 - [x] M2 `loupe annotate`: arrow, box, numbered steps, pixelate, undo (Ctrl+Z), Enter/Ctrl+C to finish.

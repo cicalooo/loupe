@@ -9,6 +9,7 @@ use crate::layer::Gfx;
 use egui::{pos2, vec2, Rect};
 use image::RgbaImage;
 use std::io::{BufRead, BufReader, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 
@@ -35,7 +36,9 @@ pub fn serve() -> Res<()> {
             let _ = writeln!(conn, "error unknown mode {mode:?}");
             continue;
         }
+        gfx.watch(Some(conn.as_raw_fd())); // a killed client cancels its overlay
         let picked = crate::select(&mut gfx, mode);
+        gfx.watch(None);
         let _ = write_reply(&mut conn, picked.as_ref().map_err(|e| e.to_string())); // client may be gone
         // A failed capture or surface may have left Wayland/EGL broken: exit, systemd restarts us clean.
         picked?;

@@ -92,6 +92,7 @@ pub struct Gfx {
     context: egl::Context,
     painter: egui_glow::Painter,
     ctx: egui::Context,
+    watch: Option<std::os::fd::RawFd>,
 }
 
 impl Gfx {
@@ -133,7 +134,13 @@ impl Gfx {
             glow::Context::from_loader_function(|name| egl.get_proc_address(name).map_or(std::ptr::null(), |f| f as *const _))
         };
         let painter = egui_glow::Painter::new(Arc::new(gl), "", None, false)?;
-        Ok(Gfx { conn, queue, st, compositor, layer_shell, viewporter, egl, display, config, context, painter, ctx: egui::Context::default() })
+        Ok(Gfx { conn, queue, st, compositor, layer_shell, viewporter, egl, display, config, context, painter, ctx: egui::Context::default(), watch: None })
+    }
+
+    /// While set, a surface closes (as if cancelled) once this fd becomes readable or hangs up:
+    /// the daemon watches the requesting client's socket so a killed client takes its overlay along.
+    pub fn watch(&mut self, fd: Option<std::os::fd::RawFd>) {
+        self.watch = fd;
     }
 
     /// Shows an egui surface on the active output, rendered at `px` physical pixels.
@@ -212,7 +219,7 @@ impl Gfx {
             while matches!(step, Step::Continue) && !st.closed {
                 if !repaint {
                     let timeout = deadline.map(|d| d.saturating_duration_since(std::time::Instant::now()));
-                    dispatch_until(&mut self.queue, st, timeout)?;
+                    dispatch_until(&mut self.queue, st, timeout, self.watch)?;
                     repaint = !st.events.is_empty() || deadline.is_some_and(|d| std::time::Instant::now() >= d);
                     if !repaint {
                         continue;
@@ -279,21 +286,24 @@ impl Drop for Gfx {
     }
 }
 
-/// Dispatches Wayland events, waiting at most `timeout` (forever if None) for new ones.
-fn dispatch_until(queue: &mut EventQueue<State>, st: &mut State, timeout: Option<std::time::Duration>) -> Res<()> {
-    let Some(timeout) = timeout else {
-        queue.blocking_dispatch(st)?;
-        return Ok(());
-    };
+/// Dispatches Wayland events, waiting at most `timeout` (forever if None) for new ones. Activity on
+/// `watch` (data or hang-up) marks the surface closed instead.
+fn dispatch_until(queue: &mut EventQueue<State>, st: &mut State, timeout: Option<std::time::Duration>, watch: Option<std::os::fd::RawFd>) -> Res<()> {
     queue.flush()?;
     if queue.dispatch_pending(st)? > 0 {
         return Ok(());
     }
     if let Some(guard) = queue.prepare_read() {
         use std::os::fd::AsRawFd;
-        let mut pfd = libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
-        let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
-        if unsafe { libc::poll(&mut pfd, 1, ms) } > 0 {
+        let pfd = |fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        // fd -1 is ignored by poll, so an unset watch costs nothing.
+        let mut fds = [pfd(guard.connection_fd().as_raw_fd()), pfd(watch.unwrap_or(-1))];
+        let ms = timeout.map_or(-1, |t| t.as_millis().min(i32::MAX as u128) as i32);
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, ms) } > 0 {
+            if fds[1].revents != 0 {
+                st.closed = true;
+                return Ok(()); // dropping the guard cancels the read
+            }
             guard.read()?;
         } // timed out: dropping the guard cancels the read
     }
@@ -474,6 +484,25 @@ smithay_client_toolkit::delegate_dispatch2!(State);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Needs a live Wayland session: `cargo test -- --ignored`. A transparent surface that never
+    /// finishes on its own closes when the watched socket's peer goes away.
+    #[test]
+    #[ignore]
+    fn watched_peer_hangup_closes_surface() {
+        use std::os::fd::AsRawFd;
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut gfx = Gfx::new().unwrap();
+        gfx.watch(Some(ours.as_raw_fd()));
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(theirs);
+        });
+        let t = std::time::Instant::now();
+        let out = gfx.run(Size::Scale(1.), Place::Passthrough, |_| (), |_, _: &()| Step::Continue).unwrap();
+        assert!(out.is_none());
+        assert!((300..1000).contains(&t.elapsed().as_millis()), "{:?}", t.elapsed());
+    }
 
     /// Needs a live Wayland session: `cargo test -- --ignored`. Opens two surfaces in turn, like
     /// `loupe pin` (overlay, then pin); each frame is a readback, so nothing is ever shown.
