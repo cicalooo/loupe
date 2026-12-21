@@ -51,6 +51,8 @@ pub enum Place {
     Fullscreen,
     /// Logical x, y, w, h above normal windows; keyboard on click. Moved by `ViewportCommand::OuterPosition`.
     Floating([i32; 4]),
+    /// Logical x, y, w, h above everything, transparent and click-through (no input at all).
+    Frame([i32; 4]),
 }
 
 /// Shows an egui surface on the active output, rendered at `px` physical pixels.
@@ -66,6 +68,7 @@ pub fn run<T>(px: [u32; 2], place: Place, setup: impl FnOnce(&egui::Context) -> 
 
     let surface = compositor.create_surface(&qh);
     let viewport = viewporter.get_viewport(&surface, &qh, ());
+    let transparent = matches!(place, Place::Frame(_));
     let layer = match place {
         Place::Fullscreen => {
             let l = layer_shell.create_layer_surface(&qh, surface, Layer::Overlay, Some("utility"), None);
@@ -79,6 +82,16 @@ pub fn run<T>(px: [u32; 2], place: Place, setup: impl FnOnce(&egui::Context) -> 
             l.set_margin(y, 0, 0, x);
             l.set_size(w.max(1) as u32, h.max(1) as u32);
             l.set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
+            l
+        }
+        Place::Frame([x, y, w, h]) => {
+            let l = layer_shell.create_layer_surface(&qh, surface, Layer::Overlay, Some("utility"), None);
+            l.set_anchor(Anchor::TOP | Anchor::LEFT);
+            l.set_margin(y, 0, 0, x);
+            l.set_size(w.max(1) as u32, h.max(1) as u32);
+            l.set_keyboard_interactivity(KeyboardInteractivity::None);
+            let empty = smithay_client_toolkit::compositor::Region::new(&compositor)?;
+            l.wl_surface().set_input_region(Some(empty.wl_region()));
             l
         }
     };
@@ -158,7 +171,7 @@ pub fn run<T>(px: [u32; 2], place: Place, setup: impl FnOnce(&egui::Context) -> 
         }
         let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
         let capture = if let Step::Capture(r) = step { Some(r) } else { None };
-        painter.clear(px, if capture.is_some() { [0.; 4] } else { [0., 0., 0., 1.] });
+        painter.clear(px, if capture.is_some() || transparent { [0.; 4] } else { [0., 0., 0., 1.] });
         painter.paint_and_update_textures(px, out.pixels_per_point, &prims, &mut out.textures_delta);
         if let Some(r) = capture {
             pixels = Some(read_pixels(painter.gl(), px[1], r));
