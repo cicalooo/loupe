@@ -19,3 +19,4 @@
 - [x] M4 `loupe record`: region → KWin zkde_screencast → GStreamer H.264 MP4 (NVENC or openh264); run again to stop; file URI to clipboard.
 - [x] Recording spotlight: outside of the region stays dimmed, red frame, toolbar with clock + Stop/Cancel (outside the region, click-through elsewhere).
 - [x] GIF export: GIF button in the recording toolbar (ffmpeg palettegen/paletteuse, 15 fps).
+- [x] Region mode merged: drag → icon toolbar (markup, redact, undo, OCR, pin, record, copy & save, cancel). Enter/Ctrl+C copy & save. `capture_on_release = true` in `~/.config/loupe/loupe.conf` restores instant capture; `annotate` = region that always shows the toolbar; `ocr`/`pin`/`record` stay instant shortcuts.

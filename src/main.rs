@@ -1,5 +1,6 @@
 mod capture;
 mod daemon;
+mod icons;
 mod layer;
 mod markup;
 mod overlay;
@@ -7,6 +8,7 @@ mod pin;
 mod record;
 mod redact;
 
+use overlay::Action;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ExtendedColorType, GrayImage, ImageEncoder, RgbaImage};
 use std::io::Write;
@@ -44,24 +46,27 @@ fn run(mode: &str, langs: Option<&str>) -> Res<()> {
         return Ok(()); // this invocation was the "stop" press
     }
     let spotlight = (mode == "record").then(record::prepare); // warm its graphics during selection
-    let (img, at) = if mode == "full" {
-        (capture_rgba()?, None)
+    let (img, at, action) = if mode == "full" {
+        (capture_rgba()?, None, Action::Save)
     } else {
         // The daemon (if running) has graphics warm; otherwise pay the startup here.
         let picked = match daemon::request(mode)? {
             Some(reply) => reply,
             None => select(&mut layer::Gfx::new()?, mode)?,
         };
-        let Some((img, at)) = picked else {
+        let Some((img, at, action)) = picked else {
             return Ok(()); // cancelled
         };
-        (img, Some(at))
+        (img, Some(at), action)
     };
-    if let (Some(at), "record") = (at, mode) {
+    if let (Some(at), Action::Record) = (at, action) {
+        // shortcut: from the toolbar the spotlight warms up only now (~100 ms without dim, overlapping
+        // the stream setup); warming it during every region selection would cost a GPU context each time.
+        let spotlight = spotlight.unwrap_or_else(record::prepare);
         let path = out_path("VIDEOS", "Videos", "Screencasts", "mp4")?;
-        return record::start(spotlight.unwrap(), at, img.width() as f32 / at.width(), &path);
+        return record::start(spotlight, at, img.width() as f32 / at.width(), &path);
     }
-    if mode == "ocr" {
+    if action == Action::Ocr {
         let g = ocr_prep(&img);
         let png = encode_png(&g, g.width(), g.height(), ExtendedColorType::L8)?;
         let mut args = vec!["stdin", "stdout", "--dpi", "300"];
@@ -78,7 +83,7 @@ fn run(mode: &str, langs: Option<&str>) -> Res<()> {
         return copy("text/plain;charset=utf-8", text.as_bytes());
     }
     let png = encode_png(&img, img.width(), img.height(), ExtendedColorType::Rgba8)?;
-    if let (Some(at), "pin") = (at, mode) {
+    if let (Some(at), Action::Pin) = (at, action) {
         return pin::show(&img, at, &png);
     }
     let path = out_path("PICTURES", "Pictures", "Screenshots", "png")?;
@@ -117,12 +122,23 @@ fn capture_rgba() -> Res<RgbaImage> {
 }
 
 /// Capture, let the user select (and annotate), and return the finished crop with its logical
-/// on-screen rect. None if cancelled.
-pub fn select(gfx: &mut layer::Gfx, mode: &str) -> Res<Option<(RgbaImage, egui::Rect)>> {
+/// on-screen rect and what to do with it. None if cancelled.
+///
+/// `region` shows the toolbar after the drag (or confirms on release with `capture_on_release = true`
+/// in ~/.config/loupe/loupe.conf); `annotate` always shows it; `ocr`, `pin`, `record` confirm on release.
+pub fn select(gfx: &mut layer::Gfx, mode: &str) -> Res<Option<(RgbaImage, egui::Rect, Action)>> {
     let mut img = capture_rgba()?;
-    let Some(sel) = overlay::select(gfx, &img, mode == "annotate")? else {
+    let fixed = match mode {
+        "ocr" => Some(Action::Ocr),
+        "pin" => Some(Action::Pin),
+        "record" => Some(Action::Record),
+        _ => None,
+    };
+    let instant = fixed.is_some() || (mode == "region" && config_flag(&read_config(), "capture_on_release"));
+    let Some(sel) = overlay::select(gfx, &img, instant)? else {
         return Ok(None);
     };
+    let action = fixed.unwrap_or(sel.action);
     for r in sel.pixelate {
         markup::pixelate(&mut img, r);
     }
@@ -131,7 +147,24 @@ pub fn select(gfx: &mut layer::Gfx, mode: &str) -> Res<Option<(RgbaImage, egui::
     if let Some(layer) = sel.marks {
         markup::blend_premul(&mut img, &layer);
     }
-    Ok(Some((img, sel.at)))
+    Ok(Some((img, sel.at, action)))
+}
+
+/// `$XDG_CONFIG_HOME/loupe/loupe.conf` (or ~/.config/...), empty if missing. Read per selection, so
+/// edits apply without restarting the daemon.
+fn read_config() -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let dir = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| format!("{home}/.config"));
+    std::fs::read_to_string(format!("{dir}/loupe/loupe.conf")).unwrap_or_default()
+}
+
+/// `key = true` (or yes/1/on) in `key = value` lines; `#` starts a comment.
+fn config_flag(conf: &str, key: &str) -> bool {
+    conf.lines()
+        .filter_map(|l| l.split('#').next()?.split_once('='))
+        .filter(|(k, _)| k.trim() == key)
+        .last()
+        .is_some_and(|(_, v)| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "yes" | "1" | "on"))
 }
 
 fn encode_png(raw: &[u8], w: u32, h: u32, color: ExtendedColorType) -> Res<Vec<u8>> {
@@ -188,6 +221,17 @@ mod tests {
         assert_eq!(pics(None), std::path::Path::new("/h/Pictures"));
         assert_eq!(pics(Some("XDG_PICTURES_DIR=\"rel\"")), std::path::Path::new("/h/Pictures"));
         assert_eq!(user_dir("/h", Some(f), "VIDEOS", "Videos"), std::path::Path::new("/h/Videos"));
+    }
+
+    #[test]
+    fn reads_config_flags() {
+        let conf = "# loupe\ncapture_on_release = true\nother=1\n";
+        assert!(config_flag(conf, "capture_on_release"));
+        assert!(!config_flag(conf, "missing"));
+        assert!(!config_flag("capture_on_release = false", "capture_on_release"));
+        assert!(!config_flag("# capture_on_release = true", "capture_on_release"));
+        assert!(config_flag("capture_on_release=off\ncapture_on_release = Yes # later wins", "capture_on_release"));
+        assert!(!config_flag("", "capture_on_release"));
     }
 
     #[test]

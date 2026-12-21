@@ -16,7 +16,7 @@ Name=Capture Region
 Exec=@BIN@ region
 
 [Desktop Action Annotate]
-Name=Annotate Region
+Name=Region with Toolbar (ignores capture_on_release)
 Exec=@BIN@ annotate
 
 [Desktop Action OCR]

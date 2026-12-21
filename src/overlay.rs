@@ -1,5 +1,7 @@
-//! Fullscreen freeze-frame. Drag to select; in `region`/`ocr` release confirms, in `annotate` a toolbar
-//! appears for arrows, boxes, numbered steps and pixelation. Enter/Ctrl+C confirms, Esc cancels.
+//! Fullscreen freeze-frame. Drag to select; then a toolbar offers markup (arrows, boxes, numbered
+//! steps, pixelation, text, auto-redact), pin and record. Enter/Ctrl+C copies and saves, Esc cancels.
+//! With `instant`, releasing the drag confirms straight away (capture_on_release, pin/record/ocr modes).
+use crate::icons::{self, Icon};
 use crate::layer::{self, Step};
 use crate::markup::{self, Crop};
 use egui::{pos2, vec2, Align2, Color32, FontId, Key, Pos2, Rect, Shape, Stroke, StrokeKind, TextureHandle, Vec2};
@@ -13,6 +15,33 @@ pub struct Selection {
     pub pixelate: Vec<Crop>,
     /// Premultiplied RGBA markup layer the size of `crop`; None when nothing was drawn.
     pub marks: Option<Vec<u8>>,
+    pub action: Action,
+}
+
+/// What the user finished the selection with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    Save, // copy + save (Enter, Ctrl+C, the check button, or an instant release)
+    Ocr,
+    Pin,
+    Record,
+}
+
+impl Action {
+    pub const ALL: [Action; 4] = [Action::Save, Action::Ocr, Action::Pin, Action::Record];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Action::Save => "save",
+            Action::Ocr => "ocr",
+            Action::Pin => "pin",
+            Action::Record => "record",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Action> {
+        Action::ALL.into_iter().find(|a| a.name() == s)
+    }
 }
 
 const RED: Color32 = Color32::from_rgb(230, 40, 40);
@@ -34,13 +63,13 @@ enum Mark {
     Text(Pos2, String),
 }
 
-pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, annotate: bool) -> Result<Option<Selection>, Box<dyn std::error::Error>> {
+pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool) -> Result<Option<Selection>, Box<dyn std::error::Error>> {
     let size = [img.width(), img.height()];
     let image = egui::ColorImage::from_rgba_unmultiplied([size[0] as usize, size[1] as usize], img.as_raw());
     let mut start: Option<Pos2> = None; // egui clears press_origin on the release frame, so keep our own
     let mut sel: Option<Rect> = None; // annotate: the confirmed selection, in points
     let (mut tool, mut marks, mut drag, mut toolbar) = (Tool::Arrow, Vec::<Mark>::new(), None::<Pos2>, Rect::NOTHING);
-    let (mut finishing, mut result, mut placed) = (false, None::<Crop>, Rect::NOTHING);
+    let (mut finishing, mut result, mut placed, mut action) = (false, None::<Crop>, Rect::NOTHING, Action::Save);
     let mut typing: Option<(Pos2, String)> = None; // text mark being typed; owns the keyboard
     let mut grab: Option<([bool; 4], Rect, Pos2)> = None; // selection edges being dragged, start rect, start pos
 
@@ -93,7 +122,7 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, annotate: bool) -> Result<O
                     start = None; // a stray click just restarts the selection
                     if let Some(crop) = r.and_then(to_px) {
                         placed = to_pt(crop);
-                        if !annotate {
+                        if instant {
                             result = Some(crop);
                             return Step::Done;
                         }
@@ -109,7 +138,7 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, annotate: bool) -> Result<O
                     marks.push(Mark::Text(q, t));
                 }
             };
-            let (mut undo, mut done, mut redact) = (false, false, false);
+            let (mut undo, mut done, mut redact, mut cancel) = (false, None::<Action>, false, false);
             if let Some((_, text)) = &mut typing {
                 for e in ui.input(|i| i.events.clone()) {
                     match e {
@@ -129,7 +158,7 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, annotate: bool) -> Result<O
                 }
                 undo = ctrl && key(Key::Z);
                 redact = !ctrl && key(Key::R);
-                done = key(Key::Enter) || (ctrl && key(Key::C));
+                done = (key(Key::Enter) || (ctrl && key(Key::C))).then_some(Action::Save);
             }
             if pressed {
                 commit(&mut typing, &mut marks); // clicking anywhere ends the text being typed
@@ -212,17 +241,39 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, annotate: bool) -> Result<O
                 .fixed_pos(at.max(screen.min))
                 .order(egui::Order::Foreground)
                 .show(ui.ctx(), |ui| {
-                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    egui::Frame::popup(ui.style()).inner_margin(4.).show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.selectable_value(&mut tool, Tool::Arrow, "Arrow (A)");
-                            ui.selectable_value(&mut tool, Tool::Box, "Box (B)");
-                            ui.selectable_value(&mut tool, Tool::Number, "Number (N)");
-                            ui.selectable_value(&mut tool, Tool::Pixelate, "Pixelate (P)");
-                            ui.selectable_value(&mut tool, Tool::Text, "Text (T)");
+                            ui.spacing_mut().item_spacing.x = 2.;
+                            let tools = [
+                                (Tool::Arrow, Icon::Arrow, "Arrow (A)"),
+                                (Tool::Box, Icon::Box, "Box (B)"),
+                                (Tool::Number, Icon::Number, "Numbered step (N)"),
+                                (Tool::Pixelate, Icon::Pixelate, "Pixelate (P)"),
+                                (Tool::Text, Icon::Text, "Text (T)"),
+                            ];
+                            for (t, icon, hint) in tools {
+                                if icons::button(ui, icon, tool == t, true, hint).clicked() {
+                                    tool = t;
+                                }
+                            }
                             ui.separator();
-                            undo |= ui.add_enabled(!marks.is_empty(), egui::Button::new("Undo (Ctrl+Z)")).clicked();
-                            redact |= ui.button("Redact (R)").on_hover_text("Pixelate emails, IPs, keys and tokens found by OCR").clicked();
-                            done |= ui.button("Copy & save (Enter)").clicked();
+                            redact |= icons::button(ui, Icon::Redact, false, true, "Auto-redact emails, IPs, keys and tokens (R)").clicked();
+                            undo |= icons::button(ui, Icon::Undo, false, !marks.is_empty(), "Undo (Ctrl+Z)").clicked();
+                            ui.separator();
+                            if icons::button(ui, Icon::Ocr, false, true, "Copy text (OCR)").clicked() {
+                                done = Some(Action::Ocr);
+                            }
+                            if icons::button(ui, Icon::Pin, false, true, "Pin above windows").clicked() {
+                                done = Some(Action::Pin);
+                            }
+                            if icons::button(ui, Icon::Record, false, true, "Record this region").clicked() {
+                                done = Some(Action::Record);
+                            }
+                            ui.separator();
+                            if icons::button(ui, Icon::Save, false, true, "Copy & save (Enter, Ctrl+C)").clicked() {
+                                done = Some(Action::Save);
+                            }
+                            cancel |= icons::button(ui, Icon::Cancel, false, true, "Cancel (Esc)").clicked();
                         })
                     })
                 })
@@ -240,10 +291,15 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, annotate: bool) -> Result<O
             if undo {
                 marks.pop();
             }
-            if done {
+            if cancel {
+                result = None;
+                return Step::Done;
+            }
+            if let Some(a) = done {
                 commit(&mut typing, &mut marks);
                 result = to_px(s);
                 placed = s;
+                action = a;
                 finishing = true;
                 ui.ctx().request_repaint(); // the next frame is the transparent readback
             }
@@ -255,6 +311,7 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, annotate: bool) -> Result<O
         at: placed,
         pixelate: marks.iter().filter_map(|m| if let Mark::Pixelate(c, ..) = m { Some(*c) } else { None }).collect(),
         marks: pixels,
+        action,
     }))
 }
 
