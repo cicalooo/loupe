@@ -1,4 +1,5 @@
 mod capture;
+mod daemon;
 mod layer;
 mod markup;
 mod overlay;
@@ -14,11 +15,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: loupe [region|annotate|ocr|pin|record|full]";
+const USAGE: &str = "usage: loupe [region|annotate|ocr|pin|record|full|daemon]";
 
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "region".into());
-    if !matches!(mode.as_str(), "region" | "annotate" | "ocr" | "pin" | "record" | "full") {
+    if !matches!(mode.as_str(), "region" | "annotate" | "ocr" | "pin" | "record" | "full" | "daemon") {
         eprintln!("{USAGE}");
         std::process::exit(2);
     }
@@ -29,29 +30,28 @@ fn main() {
 }
 
 fn run(mode: &str) -> Res<()> {
+    if mode == "daemon" {
+        return daemon::serve();
+    }
     if mode == "record" && record::stop_running() {
         return Ok(()); // this invocation was the "stop" press
     }
-    let shot = capture::active_screen()?;
-    let mut img = RgbaImage::from_raw(shot.width, shot.height, shot.rgba).ok_or("capture size mismatch")?;
-    let mut at = None;
-    if mode != "full" {
-        let Some(sel) = overlay::select(&img, mode == "annotate")? else {
+    let (img, at) = if mode == "full" {
+        (capture_rgba()?, None)
+    } else {
+        // The daemon (if running) has graphics warm; otherwise pay the startup here.
+        let picked = match daemon::request(mode)? {
+            Some(reply) => reply,
+            None => select(&mut layer::Gfx::new()?, mode)?,
+        };
+        let Some((img, at)) = picked else {
             return Ok(()); // cancelled
         };
-        if mode == "record" {
-            let path = out_path("VIDEOS", "Videos", "Screencasts", "mp4")?;
-            return record::start(sel.at, sel.crop.2 as f32 / sel.at.width(), &path);
-        }
-        for r in sel.pixelate {
-            markup::pixelate(&mut img, r);
-        }
-        at = Some(sel.at);
-        let (x, y, w, h) = sel.crop;
-        img = image::imageops::crop_imm(&img, x, y, w, h).to_image();
-        if let Some(layer) = sel.marks {
-            markup::blend_premul(&mut img, &layer);
-        }
+        (img, Some(at))
+    };
+    if let (Some(at), "record") = (at, mode) {
+        let path = out_path("VIDEOS", "Videos", "Screencasts", "mp4")?;
+        return record::start(at, img.width() as f32 / at.width(), &path);
     }
     if mode == "ocr" {
         let g = ocr_prep(&img);
@@ -97,6 +97,29 @@ fn user_dir(home: &str, user_dirs: Option<&str>, kind: &str, fallback: &str) -> 
         .map(|v| v.trim_matches('"').replace("$HOME", home))
         .filter(|v| v.starts_with('/'))
         .map_or_else(|| std::path::Path::new(home).join(fallback), Into::into)
+}
+
+fn capture_rgba() -> Res<RgbaImage> {
+    let shot = capture::active_screen()?;
+    Ok(RgbaImage::from_raw(shot.width, shot.height, shot.rgba).ok_or("capture size mismatch")?)
+}
+
+/// Capture, let the user select (and annotate), and return the finished crop with its logical
+/// on-screen rect. None if cancelled.
+pub fn select(gfx: &mut layer::Gfx, mode: &str) -> Res<Option<(RgbaImage, egui::Rect)>> {
+    let mut img = capture_rgba()?;
+    let Some(sel) = overlay::select(gfx, &img, mode == "annotate")? else {
+        return Ok(None);
+    };
+    for r in sel.pixelate {
+        markup::pixelate(&mut img, r);
+    }
+    let (x, y, w, h) = sel.crop;
+    let mut img = image::imageops::crop_imm(&img, x, y, w, h).to_image();
+    if let Some(layer) = sel.marks {
+        markup::blend_premul(&mut img, &layer);
+    }
+    Ok(Some((img, sel.at)))
 }
 
 fn encode_png(raw: &[u8], w: u32, h: u32, color: ExtendedColorType) -> Res<Vec<u8>> {

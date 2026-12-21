@@ -34,7 +34,7 @@ enum Mark {
     Text(Pos2, String),
 }
 
-pub fn select(img: &RgbaImage, annotate: bool) -> Result<Option<Selection>, Box<dyn std::error::Error>> {
+pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, annotate: bool) -> Result<Option<Selection>, Box<dyn std::error::Error>> {
     let size = [img.width(), img.height()];
     let image = egui::ColorImage::from_rgba_unmultiplied([size[0] as usize, size[1] as usize], img.as_raw());
     let mut start: Option<Pos2> = None; // egui clears press_origin on the release frame, so keep our own
@@ -44,7 +44,7 @@ pub fn select(img: &RgbaImage, annotate: bool) -> Result<Option<Selection>, Box<
     let mut typing: Option<(Pos2, String)> = None; // text mark being typed; owns the keyboard
     let mut grab: Option<([bool; 4], Rect, Pos2)> = None; // selection edges being dragged, start rect, start pos
 
-    let pixels = layer::run(
+    let pixels = gfx.run(
         size,
         layer::Place::Fullscreen,
         |ctx| ctx.load_texture("shot", image, egui::TextureOptions::NEAREST),

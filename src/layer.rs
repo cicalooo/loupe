@@ -13,6 +13,7 @@ use smithay_client_toolkit::{
         client::{
             delegate_noop,
             globals::registry_queue_init,
+            EventQueue,
             protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface},
             Connection, Proxy, QueueHandle,
         },
@@ -55,145 +56,195 @@ pub enum Place {
     Frame([i32; 4]),
 }
 
-/// Shows an egui surface on the active output, rendered at `px` physical pixels.
-/// `setup` runs once (load textures); `frame` runs per repaint with its result and says what to do next.
-pub fn run<T>(px: [u32; 2], place: Place, setup: impl FnOnce(&egui::Context) -> T, mut frame: impl FnMut(&mut egui::Ui, &T) -> Step) -> Res<Option<Vec<u8>>> {
-    let conn = Connection::connect_to_env()?;
-    let (globals, mut queue) = registry_queue_init(&conn)?;
-    let qh = queue.handle();
-    let compositor = CompositorState::bind(&globals, &qh)?;
-    let layer_shell = LayerShell::bind(&globals, &qh).map_err(|e| format!("layer shell unavailable: {e}"))?;
-    let viewporter: WpViewporter = globals.bind(&qh, 1..=1, ())?;
-    let cursor_shapes = CursorShapeManager::bind(&globals, &qh).ok();
+/// One-shot: connect, show one surface, tear everything down.
+pub fn run<T>(px: [u32; 2], place: Place, setup: impl FnOnce(&egui::Context) -> T, frame: impl FnMut(&mut egui::Ui, &T) -> Step) -> Res<Option<Vec<u8>>> {
+    Gfx::new()?.run(px, place, setup, frame)
+}
 
-    let surface = compositor.create_surface(&qh);
-    let viewport = viewporter.get_viewport(&surface, &qh, ());
-    let transparent = matches!(place, Place::Frame(_));
-    let layer = match place {
-        Place::Fullscreen => {
-            let l = layer_shell.create_layer_surface(&qh, surface, Layer::Overlay, Some("utility"), None);
-            l.set_anchor(Anchor::all());
-            l.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
-            l
-        }
-        Place::Floating([x, y, w, h]) => {
-            let l = layer_shell.create_layer_surface(&qh, surface, Layer::Top, Some("utility"), None);
-            l.set_anchor(Anchor::TOP | Anchor::LEFT);
-            l.set_margin(y, 0, 0, x);
-            l.set_size(w.max(1) as u32, h.max(1) as u32);
-            l.set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
-            l
-        }
-        Place::Frame([x, y, w, h]) => {
-            let l = layer_shell.create_layer_surface(&qh, surface, Layer::Overlay, Some("utility"), None);
-            l.set_anchor(Anchor::TOP | Anchor::LEFT);
-            l.set_margin(y, 0, 0, x);
-            l.set_size(w.max(1) as u32, h.max(1) as u32);
-            l.set_keyboard_interactivity(KeyboardInteractivity::None);
-            let empty = smithay_client_toolkit::compositor::Region::new(&compositor)?;
-            l.wl_surface().set_input_region(Some(empty.wl_region()));
-            l
-        }
-    };
-    layer.set_exclusive_zone(-1); // ignore panels' reserved space: margins are screen coordinates
-    layer.commit();
+/// A Wayland connection with EGL and egui ready to show surfaces. Creating it costs ~80 ms on
+/// NVIDIA (driver load + first context bind), so the daemon keeps one alive between requests.
+pub struct Gfx {
+    conn: Connection,
+    queue: EventQueue<State>,
+    st: State,
+    compositor: CompositorState,
+    layer_shell: LayerShell,
+    viewporter: WpViewporter,
+    egl: egl::Instance<egl::Static>,
+    display: egl::Display,
+    config: egl::Config,
+    context: egl::Context,
+    painter: egui_glow::Painter,
+    ctx: egui::Context,
+}
 
-    let mut st = State {
-        registry: RegistryState::new(&globals),
-        seats: SeatState::new(&globals, &qh),
-        outputs: OutputState::new(&globals, &qh),
-        layer,
-        cursor_shapes,
-        shape_device: None,
-        enter_serial: None,
-        shape: Shape::Crosshair,
-        logical: None,
-        events: Vec::new(),
-        mods: egui::Modifiers::NONE,
-        closed: false,
-    };
-    while st.logical.is_none() {
-        queue.blocking_dispatch(&mut st)?;
-        if st.closed {
-            return Ok(None);
-        }
-    }
-    let [lw, lh] = st.logical.unwrap();
-    // Buffer at capture resolution, scaled by the compositor to the logical size: pixel-exact at any scale.
-    viewport.set_destination(lw as i32, lh as i32);
-    let ppp = px[0] as f32 / lw as f32;
-
-    // EGL + glow on the layer surface.
-    let egl = egl::Instance::new(egl::Static);
-    let display = unsafe { egl.get_display(conn.backend().display_ptr() as egl::NativeDisplayType) }.ok_or("no EGL display")?;
-    egl.initialize(display)?;
-    egl.bind_api(egl::OPENGL_ES_API)?;
-    let attrs = [
-        egl::RED_SIZE, 8, egl::GREEN_SIZE, 8, egl::BLUE_SIZE, 8, egl::ALPHA_SIZE, 8, // alpha for markup readback
-        egl::SURFACE_TYPE, egl::WINDOW_BIT, egl::RENDERABLE_TYPE, egl::OPENGL_ES3_BIT, egl::NONE,
-    ];
-    let config = egl.choose_first_config(display, &attrs)?.ok_or("no EGL config")?;
-    let context = egl.create_context(display, config, None, &[egl::CONTEXT_MAJOR_VERSION, 3, egl::NONE])?;
-    let wl_egl = wayland_egl::WlEglSurface::new(st.layer.wl_surface().id(), px[0] as i32, px[1] as i32)?;
-    let egl_surface = unsafe { egl.create_window_surface(display, config, wl_egl.ptr() as egl::NativeWindowType, None)? };
-    egl.make_current(display, Some(egl_surface), Some(egl_surface), Some(context))?;
-    let gl = unsafe {
-        glow::Context::from_loader_function(|name| egl.get_proc_address(name).map_or(std::ptr::null(), |f| f as *const _))
-    };
-    let mut painter = egui_glow::Painter::new(Arc::new(gl), "", None, false)?;
-
-    let ctx = egui::Context::default();
-    let assets = setup(&ctx);
-    let mut step = Step::Continue;
-    let mut pixels = None;
-    let mut repaint = true;
-    while matches!(step, Step::Continue) && !st.closed {
-        if !repaint {
-            queue.blocking_dispatch(&mut st)?;
-            repaint = !st.events.is_empty();
-            if !repaint {
-                continue;
-            }
-        }
-        let mut raw = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(lw as f32, lh as f32))),
-            events: std::mem::take(&mut st.events),
-            focused: true,
-            ..Default::default()
+impl Gfx {
+    pub fn new() -> Res<Gfx> {
+        let conn = Connection::connect_to_env()?;
+        let (globals, queue) = registry_queue_init(&conn)?;
+        let qh = queue.handle();
+        let compositor = CompositorState::bind(&globals, &qh)?;
+        let layer_shell = LayerShell::bind(&globals, &qh).map_err(|e| format!("layer shell unavailable: {e}"))?;
+        let viewporter: WpViewporter = globals.bind(&qh, 1..=1, ())?;
+        let st = State {
+            registry: RegistryState::new(&globals),
+            seats: SeatState::new(&globals, &qh),
+            outputs: OutputState::new(&globals, &qh),
+            layer: None,
+            cursor_shapes: CursorShapeManager::bind(&globals, &qh).ok(),
+            shape_device: None,
+            enter_serial: None,
+            shape: Shape::Crosshair,
+            logical: None,
+            events: Vec::new(),
+            mods: egui::Modifiers::NONE,
+            closed: false,
         };
-        raw.viewports.entry(ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
-        let mut out = ctx.run_ui(raw, |ui| step = frame(ui, &assets));
-        st.set_cursor(out.platform_output.cursor_icon);
-        for cmd in out.viewport_output.get(&ViewportId::ROOT).map_or(&[][..], |v| &v.commands) {
-            if let egui::ViewportCommand::OuterPosition(p) = cmd {
-                st.layer.set_margin(p.y.round() as i32, 0, 0, p.x.round() as i32);
-            }
-        }
-        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
-        let capture = if let Step::Capture(r) = step { Some(r) } else { None };
-        painter.clear(px, if capture.is_some() || transparent { [0.; 4] } else { [0., 0., 0., 1.] });
-        painter.paint_and_update_textures(px, out.pixels_per_point, &prims, &mut out.textures_delta);
-        if let Some(r) = capture {
-            pixels = Some(read_pixels(painter.gl(), px[1], r));
-            break; // never swapped: the readback frame is not shown
-        }
-        egl.swap_buffers(display, egl_surface)?;
-        repaint = out.viewport_output.get(&ViewportId::ROOT).is_some_and(|v| v.repaint_delay.is_zero());
+
+        let egl = egl::Instance::new(egl::Static);
+        let display = unsafe { egl.get_display(conn.backend().display_ptr() as egl::NativeDisplayType) }.ok_or("no EGL display")?;
+        egl.initialize(display)?;
+        egl.bind_api(egl::OPENGL_ES_API)?;
+        let attrs = [
+            egl::RED_SIZE, 8, egl::GREEN_SIZE, 8, egl::BLUE_SIZE, 8, egl::ALPHA_SIZE, 8, // alpha for markup readback
+            egl::SURFACE_TYPE, egl::WINDOW_BIT, egl::RENDERABLE_TYPE, egl::OPENGL_ES3_BIT, egl::NONE,
+        ];
+        let config = egl.choose_first_config(display, &attrs)?.ok_or("no EGL config")?;
+        let context = egl.create_context(display, config, None, &[egl::CONTEXT_MAJOR_VERSION, 3, egl::NONE])?;
+        // Surfaceless bind (EGL_KHR_surfaceless_context): pays the driver's first-bind cost now, not per surface.
+        egl.make_current(display, None, None, Some(context))?;
+        let gl = unsafe {
+            glow::Context::from_loader_function(|name| egl.get_proc_address(name).map_or(std::ptr::null(), |f| f as *const _))
+        };
+        let painter = egui_glow::Painter::new(Arc::new(gl), "", None, false)?;
+        Ok(Gfx { conn, queue, st, compositor, layer_shell, viewporter, egl, display, config, context, painter, ctx: egui::Context::default() })
     }
 
-    // Unmap before the caller encodes/OCRs, so the overlay vanishes immediately.
-    painter.destroy();
-    egl.make_current(display, None, None, None)?;
-    egl.destroy_surface(display, egl_surface)?;
-    egl.destroy_context(display, context)?;
-    // Mesa caches EGLDisplays by wl_display pointer; a later connection can reuse the address and get
-    // this display's stale state ("invalid object") unless it is terminated.
-    egl.terminate(display)?;
-    drop(wl_egl);
-    viewport.destroy();
-    drop(st);
-    conn.roundtrip()?;
-    Ok(pixels)
+    /// Shows an egui surface on the active output, rendered at `px` physical pixels.
+    /// `setup` runs once (load textures); `frame` runs per repaint with its result and says what to do next.
+    pub fn run<T>(
+        &mut self,
+        px: [u32; 2],
+        place: Place,
+        setup: impl FnOnce(&egui::Context) -> T,
+        mut frame: impl FnMut(&mut egui::Ui, &T) -> Step,
+    ) -> Res<Option<Vec<u8>>> {
+        let qh = self.queue.handle();
+        let surface = self.compositor.create_surface(&qh);
+        let viewport = self.viewporter.get_viewport(&surface, &qh, ());
+        let transparent = matches!(place, Place::Frame(_));
+        let shell = &self.layer_shell;
+        let layer = match place {
+            Place::Fullscreen => {
+                let l = shell.create_layer_surface(&qh, surface, Layer::Overlay, Some("utility"), None);
+                l.set_anchor(Anchor::all());
+                l.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+                l
+            }
+            Place::Floating([x, y, w, h]) => {
+                let l = shell.create_layer_surface(&qh, surface, Layer::Top, Some("utility"), None);
+                l.set_anchor(Anchor::TOP | Anchor::LEFT);
+                l.set_margin(y, 0, 0, x);
+                l.set_size(w.max(1) as u32, h.max(1) as u32);
+                l.set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
+                l
+            }
+            Place::Frame([x, y, w, h]) => {
+                let l = shell.create_layer_surface(&qh, surface, Layer::Overlay, Some("utility"), None);
+                l.set_anchor(Anchor::TOP | Anchor::LEFT);
+                l.set_margin(y, 0, 0, x);
+                l.set_size(w.max(1) as u32, h.max(1) as u32);
+                l.set_keyboard_interactivity(KeyboardInteractivity::None);
+                let empty = smithay_client_toolkit::compositor::Region::new(&self.compositor)?;
+                l.wl_surface().set_input_region(Some(empty.wl_region()));
+                l
+            }
+        };
+        layer.set_exclusive_zone(-1); // ignore panels' reserved space: margins are screen coordinates
+        layer.commit();
+        let wl_surface = layer.wl_surface().clone();
+
+        let st = &mut self.st;
+        (st.layer, st.logical, st.closed, st.enter_serial, st.shape) = (Some(layer), None, false, None, Shape::Crosshair);
+        st.events.clear();
+        let result = (|| {
+            while st.logical.is_none() {
+                self.queue.blocking_dispatch(st)?;
+                if st.closed {
+                    return Ok(None);
+                }
+            }
+            let [lw, lh] = st.logical.unwrap();
+            // Buffer at capture resolution, scaled by the compositor to the logical size: pixel-exact at any scale.
+            viewport.set_destination(lw as i32, lh as i32);
+            let ppp = px[0] as f32 / lw as f32;
+
+            let (egl, display) = (&self.egl, self.display);
+            let wl_egl = wayland_egl::WlEglSurface::new(wl_surface.id(), px[0] as i32, px[1] as i32)?;
+            let egl_surface = unsafe { egl.create_window_surface(display, self.config, wl_egl.ptr() as egl::NativeWindowType, None)? };
+            egl.make_current(display, Some(egl_surface), Some(egl_surface), Some(self.context))?;
+
+            let ctx = &self.ctx;
+            let assets = setup(ctx);
+            let mut step = Step::Continue;
+            let mut pixels = None;
+            let mut repaint = true;
+            while matches!(step, Step::Continue) && !st.closed {
+                if !repaint {
+                    self.queue.blocking_dispatch(st)?;
+                    repaint = !st.events.is_empty();
+                    if !repaint {
+                        continue;
+                    }
+                }
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(lw as f32, lh as f32))),
+                    events: std::mem::take(&mut st.events),
+                    focused: true,
+                    ..Default::default()
+                };
+                raw.viewports.entry(ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+                let mut out = ctx.run_ui(raw, |ui| step = frame(ui, &assets));
+                st.set_cursor(out.platform_output.cursor_icon);
+                for cmd in out.viewport_output.get(&ViewportId::ROOT).map_or(&[][..], |v| &v.commands) {
+                    if let (egui::ViewportCommand::OuterPosition(p), Some(l)) = (cmd, &st.layer) {
+                        l.set_margin(p.y.round() as i32, 0, 0, p.x.round() as i32);
+                    }
+                }
+                let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+                let capture = if let Step::Capture(r) = step { Some(r) } else { None };
+                self.painter.clear(px, if capture.is_some() || transparent { [0.; 4] } else { [0., 0., 0., 1.] });
+                self.painter.paint_and_update_textures(px, out.pixels_per_point, &prims, &mut out.textures_delta);
+                if let Some(r) = capture {
+                    pixels = Some(read_pixels(self.painter.gl(), px[1], r));
+                    break; // never swapped: the readback frame is not shown
+                }
+                egl.swap_buffers(display, egl_surface)?;
+                repaint = out.viewport_output.get(&ViewportId::ROOT).is_some_and(|v| v.repaint_delay.is_zero());
+            }
+            drop(assets); // free this surface's textures (applied on the next run's first frame)
+            egl.make_current(display, None, None, Some(self.context))?;
+            egl.destroy_surface(display, egl_surface)?;
+            Ok(pixels)
+        })();
+
+        // Unmap before the caller encodes/OCRs, so the surface vanishes immediately.
+        viewport.destroy();
+        self.st.layer = None;
+        self.conn.roundtrip()?;
+        result
+    }
+}
+
+impl Drop for Gfx {
+    fn drop(&mut self) {
+        self.painter.destroy();
+        let _ = self.egl.make_current(self.display, None, None, None);
+        let _ = self.egl.destroy_context(self.display, self.context);
+        // Mesa caches EGLDisplays by wl_display pointer; a later connection can reuse the address and
+        // get this display's stale state ("invalid object") unless it is terminated.
+        let _ = self.egl.terminate(self.display);
+    }
 }
 
 /// Reads the back buffer's `[x, y, w, h]` (top-left origin) as top-row-first RGBA.
@@ -213,7 +264,7 @@ struct State {
     registry: RegistryState,
     seats: SeatState,
     outputs: OutputState,
-    layer: LayerSurface,
+    layer: Option<LayerSurface>, // the surface being shown, if any
     cursor_shapes: Option<CursorShapeManager>,
     shape_device: Option<WpCursorShapeDeviceV1>,
     enter_serial: Option<u32>, // cursor shapes may only be set with the latest enter serial
@@ -236,7 +287,7 @@ impl LayerShellHandler for State {
 
 impl PointerHandler for State {
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
-        for e in events.iter().filter(|e| &e.surface == self.layer.wl_surface()) {
+        for e in events.iter().filter(|e| self.layer.as_ref().is_some_and(|l| &e.surface == l.wl_surface())) {
             let pos = pos2(e.position.0 as f32, e.position.1 as f32);
             match e.kind {
                 PointerEventKind::Enter { serial } => {
@@ -378,5 +429,12 @@ mod tests {
         let readback = |_: &mut egui::Ui, _: &()| Step::Capture([0, 0, 1, 1]);
         assert!(run([64, 64], Place::Fullscreen, |_| (), readback).unwrap().is_some());
         assert!(run([64, 64], Place::Floating([0, 0, 64, 64]), |_| (), readback).unwrap().is_some());
+        // The daemon's pattern: one warm Gfx, several surfaces.
+        let mut gfx = Gfx::new().unwrap();
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            assert!(gfx.run([64, 64], Place::Fullscreen, |_| (), readback).unwrap().is_some());
+            eprintln!("warm surface round trip: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        }
     }
 }
