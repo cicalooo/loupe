@@ -1,5 +1,6 @@
 mod capture;
 mod layer;
+mod markup;
 mod overlay;
 
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
@@ -10,11 +11,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: loupe [region|ocr|full]";
+const USAGE: &str = "usage: loupe [region|annotate|ocr|full]";
 
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "region".into());
-    if !matches!(mode.as_str(), "region" | "ocr" | "full") {
+    if !matches!(mode.as_str(), "region" | "annotate" | "ocr" | "full") {
         eprintln!("{USAGE}");
         std::process::exit(2);
     }
@@ -28,10 +29,17 @@ fn run(mode: &str) -> Res<()> {
     let shot = capture::active_screen()?;
     let mut img = RgbaImage::from_raw(shot.width, shot.height, shot.rgba).ok_or("capture size mismatch")?;
     if mode != "full" {
-        let Some((x, y, w, h)) = overlay::select(img.width(), img.height(), img.as_raw())? else {
+        let Some(sel) = overlay::select(&img, mode == "annotate")? else {
             return Ok(()); // cancelled
         };
+        for r in sel.pixelate {
+            markup::pixelate(&mut img, r);
+        }
+        let (x, y, w, h) = sel.crop;
         img = image::imageops::crop_imm(&img, x, y, w, h).to_image();
+        if let Some(layer) = sel.marks {
+            markup::blend_premul(&mut img, &layer);
+        }
     }
     if mode == "ocr" {
         let g = ocr_prep(&img);

@@ -6,9 +6,10 @@
 - [ ] Active screen only; no cross-monitor drag (CaptureWorkspace + one layer surface per output).
 - [ ] Save dir ignores `XDG_PICTURES_DIR`.
 - [ ] OCR language fixed to `eng`.
-- [ ] Overlay input: only Esc/Enter keys and no scroll mapped (`src/layer.rs`).
+- [ ] Overlay input: no scroll or key repeat mapped (`src/layer.rs`).
 
 ## Next
-- M2 markup on the overlay: arrows, rect, numbered steps, blur/pixelate, undo.
+- [x] M2 `loupe annotate`: arrow, box, numbered steps, pixelate, undo (Ctrl+Z), Enter/Ctrl+C to finish.
+- [ ] M2 follow-ups: text tool, colour/width picker, move/resize the selection after release.
 - M3 pin window, redaction presets.
 - M4 PipeWire clips.

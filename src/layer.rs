@@ -37,9 +37,17 @@ use std::sync::Arc;
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
+pub enum Step {
+    Continue,
+    Done,
+    /// Paint this frame on a transparent background and return its pixels in this x, y, w, h rect
+    /// (premultiplied RGBA, top row first), then close.
+    Capture([u32; 4]),
+}
+
 /// Shows a fullscreen overlay on the active output, rendered at `px` physical pixels.
-/// `setup` runs once (load textures); `frame` runs per repaint with its result and returns true when done.
-pub fn run<T>(px: [u32; 2], setup: impl FnOnce(&egui::Context) -> T, mut frame: impl FnMut(&mut egui::Ui, &T) -> bool) -> Res<()> {
+/// `setup` runs once (load textures); `frame` runs per repaint with its result and says what to do next.
+pub fn run<T>(px: [u32; 2], setup: impl FnOnce(&egui::Context) -> T, mut frame: impl FnMut(&mut egui::Ui, &T) -> Step) -> Res<Option<Vec<u8>>> {
     let conn = Connection::connect_to_env()?;
     let (globals, mut queue) = registry_queue_init(&conn)?;
     let qh = queue.handle();
@@ -71,7 +79,7 @@ pub fn run<T>(px: [u32; 2], setup: impl FnOnce(&egui::Context) -> T, mut frame: 
     while st.logical.is_none() {
         queue.blocking_dispatch(&mut st)?;
         if st.closed {
-            return Ok(());
+            return Ok(None);
         }
     }
     let [lw, lh] = st.logical.unwrap();
@@ -85,7 +93,7 @@ pub fn run<T>(px: [u32; 2], setup: impl FnOnce(&egui::Context) -> T, mut frame: 
     egl.initialize(display)?;
     egl.bind_api(egl::OPENGL_ES_API)?;
     let attrs = [
-        egl::RED_SIZE, 8, egl::GREEN_SIZE, 8, egl::BLUE_SIZE, 8,
+        egl::RED_SIZE, 8, egl::GREEN_SIZE, 8, egl::BLUE_SIZE, 8, egl::ALPHA_SIZE, 8, // alpha for markup readback
         egl::SURFACE_TYPE, egl::WINDOW_BIT, egl::RENDERABLE_TYPE, egl::OPENGL_ES3_BIT, egl::NONE,
     ];
     let config = egl.choose_first_config(display, &attrs)?.ok_or("no EGL config")?;
@@ -100,9 +108,10 @@ pub fn run<T>(px: [u32; 2], setup: impl FnOnce(&egui::Context) -> T, mut frame: 
 
     let ctx = egui::Context::default();
     let assets = setup(&ctx);
-    let mut done = false;
+    let mut step = Step::Continue;
+    let mut pixels = None;
     let mut repaint = true;
-    while !done && !st.closed {
+    while matches!(step, Step::Continue) && !st.closed {
         if !repaint {
             queue.blocking_dispatch(&mut st)?;
             repaint = !st.events.is_empty();
@@ -117,10 +126,15 @@ pub fn run<T>(px: [u32; 2], setup: impl FnOnce(&egui::Context) -> T, mut frame: 
             ..Default::default()
         };
         raw.viewports.entry(ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
-        let mut out = ctx.run_ui(raw, |ui| done |= frame(ui, &assets));
+        let mut out = ctx.run_ui(raw, |ui| step = frame(ui, &assets));
         let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
-        painter.clear(px, [0., 0., 0., 1.]);
+        let capture = if let Step::Capture(r) = step { Some(r) } else { None };
+        painter.clear(px, if capture.is_some() { [0.; 4] } else { [0., 0., 0., 1.] });
         painter.paint_and_update_textures(px, out.pixels_per_point, &prims, &mut out.textures_delta);
+        if let Some(r) = capture {
+            pixels = Some(read_pixels(painter.gl(), px[1], r));
+            break; // never swapped: the readback frame is not shown
+        }
         egl.swap_buffers(display, egl_surface)?;
         repaint = out.viewport_output.get(&ViewportId::ROOT).is_some_and(|v| v.repaint_delay.is_zero());
     }
@@ -134,7 +148,20 @@ pub fn run<T>(px: [u32; 2], setup: impl FnOnce(&egui::Context) -> T, mut frame: 
     viewport.destroy();
     drop(st);
     conn.roundtrip()?;
-    Ok(())
+    Ok(pixels)
+}
+
+/// Reads the back buffer's `[x, y, w, h]` (top-left origin) as top-row-first RGBA.
+fn read_pixels(gl: &glow::Context, fb_height: u32, [x, y, w, h]: [u32; 4]) -> Vec<u8> {
+    use glow::HasContext;
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+    unsafe {
+        gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
+        let gl_y = (fb_height - y - h) as i32; // GL rows count from the bottom
+        gl.read_pixels(x as i32, gl_y, w as i32, h as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut buf)));
+    }
+    let row = (w * 4) as usize;
+    buf.chunks_exact(row).rev().flatten().copied().collect()
 }
 
 struct State {
@@ -194,7 +221,9 @@ impl State {
         let key = match event.keysym {
             Keysym::Escape => Some(egui::Key::Escape),
             Keysym::Return | Keysym::KP_Enter => Some(egui::Key::Enter),
-            _ => None, // shortcut: only Esc/Enter mapped; extend for markup hotkeys
+            Keysym::BackSpace => Some(egui::Key::Backspace),
+            Keysym::Delete => Some(egui::Key::Delete),
+            k => k.key_char().and_then(|c| egui::Key::from_name(&c.to_ascii_uppercase().to_string())),
         };
         if let Some(key) = key {
             self.events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: self.mods });

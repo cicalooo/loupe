@@ -1,52 +1,219 @@
-//! Fullscreen freeze-frame: drag a rectangle over the captured image; release confirms, Esc cancels.
-use egui::{pos2, Color32, Pos2, Rect, Stroke, StrokeKind};
+//! Fullscreen freeze-frame. Drag to select; in `region`/`ocr` release confirms, in `annotate` a toolbar
+//! appears for arrows, boxes, numbered steps and pixelation. Enter/Ctrl+C confirms, Esc cancels.
+use crate::layer::{self, Step};
+use crate::markup::{self, Crop};
+use egui::{pos2, vec2, Align2, Color32, FontId, Key, Pos2, Rect, Shape, Stroke, StrokeKind, TextureHandle, Vec2};
+use image::RgbaImage;
 
-/// Pixel-space crop rectangle: x, y, width, height.
-pub type Crop = (u32, u32, u32, u32);
+pub struct Selection {
+    pub crop: Crop,
+    /// Absolute pixel rects to pixelate (before compositing `marks`).
+    pub pixelate: Vec<Crop>,
+    /// Premultiplied RGBA markup layer the size of `crop`; None when nothing was drawn.
+    pub marks: Option<Vec<u8>>,
+}
 
-pub fn select(width: u32, height: u32, rgba: &[u8]) -> Result<Option<Crop>, Box<dyn std::error::Error>> {
-    let size = [width, height];
-    let image = egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], rgba);
+const RED: Color32 = Color32::from_rgb(230, 40, 40);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tool {
+    Arrow,
+    Box,
+    Number,
+    Pixelate,
+}
+
+enum Mark {
+    Arrow(Pos2, Pos2),
+    Box(Rect),
+    Number(Pos2, usize),
+    Pixelate(Crop, Rect, TextureHandle), // pixel rect, the same rect in points, mosaic preview
+}
+
+pub fn select(img: &RgbaImage, annotate: bool) -> Result<Option<Selection>, Box<dyn std::error::Error>> {
+    let size = [img.width(), img.height()];
+    let image = egui::ColorImage::from_rgba_unmultiplied([size[0] as usize, size[1] as usize], img.as_raw());
     let mut start: Option<Pos2> = None; // egui clears press_origin on the release frame, so keep our own
-    let mut result = None;
-    crate::layer::run(
+    let mut sel: Option<Rect> = None; // annotate: the confirmed selection, in points
+    let (mut tool, mut marks, mut drag, mut toolbar) = (Tool::Arrow, Vec::<Mark>::new(), None::<Pos2>, Rect::NOTHING);
+    let (mut finishing, mut result) = (false, None::<Crop>);
+
+    let pixels = layer::run(
         size,
         |ctx| ctx.load_texture("shot", image, egui::TextureOptions::NEAREST),
         |ui, tex| {
             let screen = ui.max_rect();
-            let p = ui.painter();
-            p.image(tex.id(), screen, Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)), Color32::WHITE);
+            let scale = size[0] as f32 / screen.width();
+            let off = screen.min.to_vec2();
+            let to_px = |r: Rect| to_pixels(r.min - off, r.max - off, scale, size);
+            let to_pt = |(x, y, w, h): Crop| Rect::from_min_size(pos2(x as f32, y as f32) / scale + off, vec2(w as f32, h as f32) / scale);
+            let p = ui.painter().clone();
+            let (origin, now, pressed, released) =
+                ui.input(|i| (i.pointer.press_origin(), i.pointer.latest_pos(), i.pointer.primary_pressed(), i.pointer.primary_released()));
+            let key = |k: Key| ui.input(|i| i.key_pressed(k));
+            let ctrl = ui.input(|i| i.modifiers.ctrl);
 
-            let (origin, now, released, esc) = ui.input(|i| {
-                (i.pointer.press_origin(), i.pointer.latest_pos(), i.pointer.primary_released(), i.key_pressed(egui::Key::Escape))
-            });
-            if origin.is_some() {
-                start = origin;
+            if finishing {
+                // Readback frame: only vector marks on transparent; pixelation is applied on the CPU.
+                marks.iter().filter(|m| !matches!(m, Mark::Pixelate(..))).for_each(|m| draw(&p, m));
+                let (x, y, w, h) = result.unwrap();
+                return if marks.iter().any(|m| !matches!(m, Mark::Pixelate(..))) { Step::Capture([x, y, w, h]) } else { Step::Done };
             }
-            let sel = start.zip(now).map(|(a, b)| Rect::from_two_pos(a, b));
+            if key(Key::Escape) {
+                result = None;
+                return Step::Done;
+            }
+
+            p.image(tex.id(), screen, Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)), Color32::WHITE);
             let dim = Color32::from_black_alpha(110);
-            match sel {
-                Some(s) => {
-                    for r in outside(screen, s) {
-                        p.rect_filled(r, 0., dim);
-                    }
-                    p.rect_stroke(s, 0., Stroke::new(1.5, Color32::from_rgb(80, 170, 255)), StrokeKind::Outside);
+            let border = Stroke::new(1.5, Color32::from_rgb(80, 170, 255));
+
+            let Some(s) = sel else {
+                if origin.is_some() {
+                    start = origin;
                 }
-                None => _ = p.rect_filled(screen, 0., dim),
+                let r = start.zip(now).map(|(a, b)| Rect::from_two_pos(a, b));
+                match r {
+                    Some(r) => {
+                        for b in outside(screen, r) {
+                            p.rect_filled(b, 0., dim);
+                        }
+                        p.rect_stroke(r, 0., border, StrokeKind::Outside);
+                    }
+                    None => _ = p.rect_filled(screen, 0., dim),
+                }
+                if released {
+                    start = None; // a stray click just restarts the selection
+                    if let Some(crop) = r.and_then(to_px) {
+                        if !annotate {
+                            result = Some(crop);
+                            return Step::Done;
+                        }
+                        sel = Some(to_pt(crop)); // snap to the pixel grid so marks line up with the export
+                    }
+                }
+                return Step::Continue;
+            };
+
+            // Annotating.
+            for (k, t) in [(Key::A, Tool::Arrow), (Key::B, Tool::Box), (Key::N, Tool::Number), (Key::P, Tool::Pixelate)] {
+                if key(k) && !ctrl {
+                    tool = t;
+                }
             }
-            if esc {
-                return true;
+            let mut undo = ctrl && key(Key::Z);
+            let mut done = key(Key::Enter) || (ctrl && key(Key::C));
+
+            let inside = |q: Pos2| s.contains(q) && !toolbar.contains(q);
+            if pressed && now.is_some_and(inside) {
+                let q = now.unwrap();
+                if tool == Tool::Number {
+                    let n = marks.iter().filter(|m| matches!(m, Mark::Number(..))).count() + 1;
+                    marks.push(Mark::Number(q, n));
+                } else {
+                    drag = Some(q);
+                }
             }
+            let live = drag.zip(now).map(|(a, b)| (a, s.clamp(b)));
             if released {
-                let scale = size[0] as f32 / screen.width();
-                let off = screen.min.to_vec2();
-                result = sel.and_then(|s| to_pixels(s.min - off, s.max - off, scale, size));
-                start = None; // a stray click just restarts the selection
+                if let Some((a, b)) = live {
+                    let r = Rect::from_two_pos(a, b);
+                    match tool {
+                        Tool::Arrow if (b - a).length() > 4. => marks.push(Mark::Arrow(a, b)),
+                        Tool::Box if r.width() > 2. && r.height() > 2. => marks.push(Mark::Box(r)),
+                        Tool::Pixelate => {
+                            if let Some(c) = to_px(r) {
+                                let (cols, rows, cells) = markup::mosaic(img, c);
+                                let im = egui::ColorImage::from_rgba_unmultiplied([cols as usize, rows as usize], &cells);
+                                let t = ui.ctx().load_texture("mosaic", im, egui::TextureOptions::NEAREST);
+                                marks.push(Mark::Pixelate(c, to_pt(c), t));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                drag = None;
             }
-            result.is_some()
+
+            // Mosaics sit on the image, everything else on top of the dim.
+            for m in &marks {
+                if let Mark::Pixelate(_, r, t) = m {
+                    p.image(t.id(), *r, Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)), Color32::WHITE);
+                }
+            }
+            for b in outside(screen, s) {
+                p.rect_filled(b, 0., dim);
+            }
+            marks.iter().filter(|m| !matches!(m, Mark::Pixelate(..))).for_each(|m| draw(&p, m));
+            if let Some((a, b)) = live {
+                match tool {
+                    Tool::Arrow => draw(&p, &Mark::Arrow(a, b)),
+                    Tool::Box => draw(&p, &Mark::Box(Rect::from_two_pos(a, b))),
+                    _ => _ = p.rect_stroke(Rect::from_two_pos(a, b), 0., Stroke::new(1., Color32::WHITE), StrokeKind::Inside),
+                }
+            }
+            p.rect_stroke(s, 0., border, StrokeKind::Outside);
+
+            let below = s.left_bottom() + vec2(0., 8.);
+            let at = if below.y + 40. < screen.bottom() { below } else { s.left_top() - vec2(0., 44.) };
+            toolbar = egui::Area::new(egui::Id::unique("loupe-tools"))
+                .fixed_pos(at.max(screen.min))
+                .order(egui::Order::Foreground)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut tool, Tool::Arrow, "Arrow (A)");
+                            ui.selectable_value(&mut tool, Tool::Box, "Box (B)");
+                            ui.selectable_value(&mut tool, Tool::Number, "Number (N)");
+                            ui.selectable_value(&mut tool, Tool::Pixelate, "Pixelate (P)");
+                            ui.separator();
+                            undo |= ui.add_enabled(!marks.is_empty(), egui::Button::new("Undo (Ctrl+Z)")).clicked();
+                            done |= ui.button("Copy & save (Enter)").clicked();
+                        })
+                    })
+                })
+                .response
+                .rect;
+
+            if undo {
+                marks.pop();
+            }
+            if done {
+                result = to_px(s);
+                finishing = true;
+                ui.ctx().request_repaint(); // the next frame is the transparent readback
+            }
+            Step::Continue
         },
     )?;
-    Ok(result)
+    Ok(result.map(|crop| Selection {
+        crop,
+        pixelate: marks.iter().filter_map(|m| if let Mark::Pixelate(c, ..) = m { Some(*c) } else { None }).collect(),
+        marks: pixels,
+    }))
+}
+
+fn draw(p: &egui::Painter, m: &Mark) {
+    match *m {
+        Mark::Arrow(a, b) => {
+            let v = b - a;
+            let len = v.length();
+            if len < 1. {
+                return;
+            }
+            let (d, head) = (v / len, 16f32.min(len));
+            let n = Vec2::new(-d.y, d.x) * head * 0.45;
+            let base = b - d * head;
+            p.line_segment([a, base + d], Stroke::new(4., RED));
+            p.add(Shape::convex_polygon(vec![b, base + n, base - n], RED, Stroke::NONE));
+        }
+        Mark::Box(r) => _ = p.rect_stroke(r, 0., Stroke::new(3., RED), StrokeKind::Inside),
+        Mark::Number(c, n) => {
+            p.circle(c, 13., RED, Stroke::new(1.5, Color32::WHITE));
+            p.text(c, Align2::CENTER_CENTER, n.to_string(), FontId::proportional(15.), Color32::WHITE);
+        }
+        Mark::Pixelate(..) => {}
+    }
 }
 
 /// The four bands of `screen` not covered by `s`.
