@@ -109,7 +109,7 @@ pub fn select(img: &RgbaImage, annotate: bool) -> Result<Option<Selection>, Box<
                     marks.push(Mark::Text(q, t));
                 }
             };
-            let (mut undo, mut done) = (false, false);
+            let (mut undo, mut done, mut redact) = (false, false, false);
             if let Some((_, text)) = &mut typing {
                 for e in ui.input(|i| i.events.clone()) {
                     match e {
@@ -128,6 +128,7 @@ pub fn select(img: &RgbaImage, annotate: bool) -> Result<Option<Selection>, Box<
                     }
                 }
                 undo = ctrl && key(Key::Z);
+                redact = !ctrl && key(Key::R);
                 done = key(Key::Enter) || (ctrl && key(Key::C));
             }
             if pressed {
@@ -174,10 +175,7 @@ pub fn select(img: &RgbaImage, annotate: bool) -> Result<Option<Selection>, Box<
                         Tool::Box if r.width() > 2. && r.height() > 2. => marks.push(Mark::Box(r)),
                         Tool::Pixelate => {
                             if let Some(c) = to_px(r) {
-                                let (cols, rows, cells) = markup::mosaic(img, c);
-                                let im = egui::ColorImage::from_rgba_unmultiplied([cols as usize, rows as usize], &cells);
-                                let t = ui.ctx().load_texture("mosaic", im, egui::TextureOptions::NEAREST);
-                                marks.push(Mark::Pixelate(c, to_pt(c), t));
+                                marks.push(mosaic_mark(ui.ctx(), img, c, to_pt(c)));
                             }
                         }
                         _ => {}
@@ -223,6 +221,7 @@ pub fn select(img: &RgbaImage, annotate: bool) -> Result<Option<Selection>, Box<
                             ui.selectable_value(&mut tool, Tool::Text, "Text (T)");
                             ui.separator();
                             undo |= ui.add_enabled(!marks.is_empty(), egui::Button::new("Undo (Ctrl+Z)")).clicked();
+                            redact |= ui.button("Redact (R)").on_hover_text("Pixelate emails, IPs, keys and tokens found by OCR").clicked();
                             done |= ui.button("Copy & save (Enter)").clicked();
                         })
                     })
@@ -230,6 +229,14 @@ pub fn select(img: &RgbaImage, annotate: bool) -> Result<Option<Selection>, Box<
                 .response
                 .rect;
 
+            if redact {
+                // Blocks the UI for the OCR pass (a few hundred ms); fine for a one-shot action.
+                match to_px(s).map(|c| crate::redact::find(img, c)) {
+                    Some(Ok(found)) => marks.extend(found.into_iter().map(|c| mosaic_mark(ui.ctx(), img, c, to_pt(c)))),
+                    Some(Err(e)) => eprintln!("loupe: redact: {e}"),
+                    None => {}
+                }
+            }
             if undo {
                 marks.pop();
             }
@@ -249,6 +256,12 @@ pub fn select(img: &RgbaImage, annotate: bool) -> Result<Option<Selection>, Box<
         pixelate: marks.iter().filter_map(|m| if let Mark::Pixelate(c, ..) = m { Some(*c) } else { None }).collect(),
         marks: pixels,
     }))
+}
+
+fn mosaic_mark(ctx: &egui::Context, img: &RgbaImage, c: Crop, at: Rect) -> Mark {
+    let (cols, rows, cells) = markup::mosaic(img, c);
+    let im = egui::ColorImage::from_rgba_unmultiplied([cols as usize, rows as usize], &cells);
+    Mark::Pixelate(c, at, ctx.load_texture("mosaic", im, egui::TextureOptions::NEAREST))
 }
 
 fn draw(p: &egui::Painter, m: &Mark) {

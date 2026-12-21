@@ -13,5 +13,5 @@
 - [x] Resize the selection by its edges/corners, Shift+drag to move; cursor shows the grip.
 - [ ] Later: text formatting, colour/width picker.
 - [x] M3 `loupe pin`: region floats above windows in place; drag, Ctrl+C, Esc/right-click.
-- [ ] M3 redaction presets.
+- [x] M3 auto-redact (R in annotate): OCR word boxes, pixelate emails/IPs/keys/tokens/JWTs.
 - M4 PipeWire clips.

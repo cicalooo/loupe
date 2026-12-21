@@ -3,6 +3,7 @@ mod layer;
 mod markup;
 mod overlay;
 mod pin;
+mod redact;
 
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ExtendedColorType, GrayImage, ImageEncoder, RgbaImage};
