@@ -793,6 +793,7 @@ dependencies = [
  "egui_glow",
  "image",
  "khronos-egl",
+ "libc",
  "smithay-client-toolkit",
  "wayland-egl",
  "wayland-protocols-plasma",

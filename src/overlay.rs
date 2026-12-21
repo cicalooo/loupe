@@ -45,7 +45,7 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, annotate: bool) -> Result<O
     let mut grab: Option<([bool; 4], Rect, Pos2)> = None; // selection edges being dragged, start rect, start pos
 
     let pixels = gfx.run(
-        size,
+        layer::Size::Px(size),
         layer::Place::Fullscreen,
         |ctx| ctx.load_texture("shot", image, egui::TextureOptions::NEAREST),
         |ui, tex| {
@@ -330,7 +330,7 @@ fn cursor_for(e: [bool; 4]) -> egui::CursorIcon {
 }
 
 /// The four bands of `screen` not covered by `s`.
-fn outside(screen: Rect, s: Rect) -> [Rect; 4] {
+pub fn outside(screen: Rect, s: Rect) -> [Rect; 4] {
     let s = s.intersect(screen);
     [
         Rect::from_min_max(screen.min, pos2(screen.max.x, s.min.y)),

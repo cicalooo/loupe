@@ -36,6 +36,7 @@ fn run(mode: &str) -> Res<()> {
     if mode == "record" && record::stop_running() {
         return Ok(()); // this invocation was the "stop" press
     }
+    let spotlight = (mode == "record").then(record::prepare); // warm its graphics during selection
     let (img, at) = if mode == "full" {
         (capture_rgba()?, None)
     } else {
@@ -51,7 +52,7 @@ fn run(mode: &str) -> Res<()> {
     };
     if let (Some(at), "record") = (at, mode) {
         let path = out_path("VIDEOS", "Videos", "Screencasts", "mp4")?;
-        return record::start(at, img.width() as f32 / at.width(), &path);
+        return record::start(spotlight.unwrap(), at, img.width() as f32 / at.width(), &path);
     }
     if mode == "ocr" {
         let g = ocr_prep(&img);

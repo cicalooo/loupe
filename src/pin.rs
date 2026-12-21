@@ -10,7 +10,7 @@ pub fn show(img: &RgbaImage, at: Rect, png: &[u8]) -> Result<(), Box<dyn std::er
     let mut pos = pos2(x as f32, y as f32);
     let mut grab: Option<Pos2> = None; // surface-local point held by the pointer
     layer::run(
-        [img.width(), img.height()],
+        layer::Size::Px([img.width(), img.height()]),
         Place::Floating([x, y, w, h]),
         |ctx| ctx.load_texture("pin", image, egui::TextureOptions::LINEAR),
         |ui, tex| {

@@ -52,12 +52,28 @@ pub enum Place {
     Fullscreen,
     /// Logical x, y, w, h above normal windows; keyboard on click. Moved by `ViewportCommand::OuterPosition`.
     Floating([i32; 4]),
-    /// Logical x, y, w, h above everything, transparent and click-through (no input at all).
-    Frame([i32; 4]),
+    /// Fullscreen above everything, transparent and click-through except the logical rect the frame
+    /// stores with `set_input_rect` (e.g. a toolbar). No keyboard.
+    Passthrough,
+}
+
+/// Buffer size: exact pixels (pixel-exact overlays), or a scale applied to the configured logical size.
+pub enum Size {
+    Px([u32; 2]),
+    Scale(f32),
+}
+
+/// For `Place::Passthrough`: the only logical rect that receives pointer input.
+pub fn set_input_rect(ctx: &egui::Context, r: Rect) {
+    ctx.data_mut(|d| d.insert_temp(input_id(), r));
+}
+
+fn input_id() -> egui::Id {
+    egui::Id::unique("loupe-input-rect")
 }
 
 /// One-shot: connect, show one surface, tear everything down.
-pub fn run<T>(px: [u32; 2], place: Place, setup: impl FnOnce(&egui::Context) -> T, frame: impl FnMut(&mut egui::Ui, &T) -> Step) -> Res<Option<Vec<u8>>> {
+pub fn run<T>(px: Size, place: Place, setup: impl FnOnce(&egui::Context) -> T, frame: impl FnMut(&mut egui::Ui, &T) -> Step) -> Res<Option<Vec<u8>>> {
     Gfx::new()?.run(px, place, setup, frame)
 }
 
@@ -124,7 +140,7 @@ impl Gfx {
     /// `setup` runs once (load textures); `frame` runs per repaint with its result and says what to do next.
     pub fn run<T>(
         &mut self,
-        px: [u32; 2],
+        size: Size,
         place: Place,
         setup: impl FnOnce(&egui::Context) -> T,
         mut frame: impl FnMut(&mut egui::Ui, &T) -> Step,
@@ -132,7 +148,7 @@ impl Gfx {
         let qh = self.queue.handle();
         let surface = self.compositor.create_surface(&qh);
         let viewport = self.viewporter.get_viewport(&surface, &qh, ());
-        let transparent = matches!(place, Place::Frame(_));
+        let passthrough = matches!(place, Place::Passthrough);
         let shell = &self.layer_shell;
         let layer = match place {
             Place::Fullscreen => {
@@ -149,11 +165,9 @@ impl Gfx {
                 l.set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
                 l
             }
-            Place::Frame([x, y, w, h]) => {
+            Place::Passthrough => {
                 let l = shell.create_layer_surface(&qh, surface, Layer::Overlay, Some("utility"), None);
-                l.set_anchor(Anchor::TOP | Anchor::LEFT);
-                l.set_margin(y, 0, 0, x);
-                l.set_size(w.max(1) as u32, h.max(1) as u32);
+                l.set_anchor(Anchor::all());
                 l.set_keyboard_interactivity(KeyboardInteractivity::None);
                 let empty = smithay_client_toolkit::compositor::Region::new(&self.compositor)?;
                 l.wl_surface().set_input_region(Some(empty.wl_region()));
@@ -175,6 +189,10 @@ impl Gfx {
                 }
             }
             let [lw, lh] = st.logical.unwrap();
+            let px = match size {
+                Size::Px(px) => px,
+                Size::Scale(s) => [(lw as f32 * s).round() as u32, (lh as f32 * s).round() as u32],
+            };
             // Buffer at capture resolution, scaled by the compositor to the logical size: pixel-exact at any scale.
             viewport.set_destination(lw as i32, lh as i32);
             let ppp = px[0] as f32 / lw as f32;
@@ -189,10 +207,13 @@ impl Gfx {
             let mut step = Step::Continue;
             let mut pixels = None;
             let mut repaint = true;
+            let mut deadline: Option<std::time::Instant> = None; // egui's request_repaint_after
+            let mut input_rect = None;
             while matches!(step, Step::Continue) && !st.closed {
                 if !repaint {
-                    self.queue.blocking_dispatch(st)?;
-                    repaint = !st.events.is_empty();
+                    let timeout = deadline.map(|d| d.saturating_duration_since(std::time::Instant::now()));
+                    dispatch_until(&mut self.queue, st, timeout)?;
+                    repaint = !st.events.is_empty() || deadline.is_some_and(|d| std::time::Instant::now() >= d);
                     if !repaint {
                         continue;
                     }
@@ -211,16 +232,27 @@ impl Gfx {
                         l.set_margin(p.y.round() as i32, 0, 0, p.x.round() as i32);
                     }
                 }
+                let wanted: Option<Rect> = ctx.data(|d| d.get_temp(input_id()));
+                if passthrough && wanted != input_rect {
+                    let region = smithay_client_toolkit::compositor::Region::new(&self.compositor)?;
+                    if let Some(r) = wanted {
+                        region.add(r.min.x.floor() as i32, r.min.y.floor() as i32, r.width().ceil() as i32, r.height().ceil() as i32);
+                    }
+                    wl_surface.set_input_region(Some(region.wl_region())); // applied by the swap's commit
+                    input_rect = wanted;
+                }
                 let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
                 let capture = if let Step::Capture(r) = step { Some(r) } else { None };
-                self.painter.clear(px, if capture.is_some() || transparent { [0.; 4] } else { [0., 0., 0., 1.] });
+                self.painter.clear(px, if capture.is_some() || passthrough { [0.; 4] } else { [0., 0., 0., 1.] });
                 self.painter.paint_and_update_textures(px, out.pixels_per_point, &prims, &mut out.textures_delta);
                 if let Some(r) = capture {
                     pixels = Some(read_pixels(self.painter.gl(), px[1], r));
                     break; // never swapped: the readback frame is not shown
                 }
                 egl.swap_buffers(display, egl_surface)?;
-                repaint = out.viewport_output.get(&ViewportId::ROOT).is_some_and(|v| v.repaint_delay.is_zero());
+                let delay = out.viewport_output.get(&ViewportId::ROOT).map_or(std::time::Duration::MAX, |v| v.repaint_delay);
+                repaint = delay.is_zero();
+                deadline = std::time::Instant::now().checked_add(delay);
             }
             drop(assets); // free this surface's textures (applied on the next run's first frame)
             egl.make_current(display, None, None, Some(self.context))?;
@@ -245,6 +277,28 @@ impl Drop for Gfx {
         // get this display's stale state ("invalid object") unless it is terminated.
         let _ = self.egl.terminate(self.display);
     }
+}
+
+/// Dispatches Wayland events, waiting at most `timeout` (forever if None) for new ones.
+fn dispatch_until(queue: &mut EventQueue<State>, st: &mut State, timeout: Option<std::time::Duration>) -> Res<()> {
+    let Some(timeout) = timeout else {
+        queue.blocking_dispatch(st)?;
+        return Ok(());
+    };
+    queue.flush()?;
+    if queue.dispatch_pending(st)? > 0 {
+        return Ok(());
+    }
+    if let Some(guard) = queue.prepare_read() {
+        use std::os::fd::AsRawFd;
+        let mut pfd = libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+        if unsafe { libc::poll(&mut pfd, 1, ms) } > 0 {
+            guard.read()?;
+        } // timed out: dropping the guard cancels the read
+    }
+    queue.dispatch_pending(st)?;
+    Ok(())
 }
 
 /// Reads the back buffer's `[x, y, w, h]` (top-left origin) as top-row-first RGBA.
@@ -427,13 +481,13 @@ mod tests {
     #[ignore]
     fn two_surfaces_in_one_process() {
         let readback = |_: &mut egui::Ui, _: &()| Step::Capture([0, 0, 1, 1]);
-        assert!(run([64, 64], Place::Fullscreen, |_| (), readback).unwrap().is_some());
-        assert!(run([64, 64], Place::Floating([0, 0, 64, 64]), |_| (), readback).unwrap().is_some());
+        assert!(run(Size::Px([64, 64]), Place::Fullscreen, |_| (), readback).unwrap().is_some());
+        assert!(run(Size::Px([64, 64]), Place::Floating([0, 0, 64, 64]), |_| (), readback).unwrap().is_some());
         // The daemon's pattern: one warm Gfx, several surfaces.
         let mut gfx = Gfx::new().unwrap();
         for _ in 0..3 {
             let t = std::time::Instant::now();
-            assert!(gfx.run([64, 64], Place::Fullscreen, |_| (), readback).unwrap().is_some());
+            assert!(gfx.run(Size::Px([64, 64]), Place::Fullscreen, |_| (), readback).unwrap().is_some());
             eprintln!("warm surface round trip: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
         }
     }

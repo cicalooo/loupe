@@ -6,8 +6,11 @@ use smithay_client_toolkit::reexports::client::{
     protocol::wl_registry,
     Connection, Dispatch, QueueHandle,
 };
+use crate::layer::{Gfx, Place, Size, Step};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{mpsc, Arc};
 use wayland_protocols_plasma::screencast::v1::client::{
     zkde_screencast_stream_unstable_v1::{self as stream, ZkdeScreencastStreamUnstableV1},
     zkde_screencast_unstable_v1::{self as screencast, ZkdeScreencastUnstableV1},
@@ -35,34 +38,115 @@ pub fn stop_running() -> bool {
     false
 }
 
-/// Records `at` (logical points on the output) at `scale` physical px per point until stopped.
+/// What the spotlight's buttons asked for.
+const RUNNING: u8 = 0;
+const STOP: u8 = 1;
+const CANCEL: u8 = 2;
+
+/// The recording UI, warmed up on its own thread while the user is still selecting so the dim
+/// carries straight over from the selection overlay.
+pub struct Spotlight {
+    region: mpsc::Sender<(egui::Rect, f32)>,
+    action: Arc<AtomicU8>,
+}
+
+pub fn prepare() -> Spotlight {
+    let (region, rx) = mpsc::channel::<(egui::Rect, f32)>();
+    let action = Arc::new(AtomicU8::new(RUNNING));
+    let act = action.clone();
+    std::thread::spawn(move || {
+        let gfx = Gfx::new(); // ~80 ms on NVIDIA; overlaps with the selection
+        let Ok((at, scale)) = rx.recv() else { return };
+        if let Err(e) = gfx.and_then(|mut gfx| show_spotlight(&mut gfx, at, scale, &act)) {
+            eprintln!("loupe: recording UI: {e} (run loupe record again to stop)");
+        }
+    });
+    Spotlight { region, action }
+}
+
+/// Records `at` (logical points on the output) at `scale` physical px per point until Stop, Cancel,
+/// or another `loupe record`.
 // shortcut: assumes the captured output sits at the compositor origin (single monitor); add the
 // output's logical position when multi-monitor capture lands.
-pub fn start(at: egui::Rect, scale: f32, out: &Path) -> Res<()> {
+pub fn start(ui: Spotlight, at: egui::Rect, scale: f32, out: &Path) -> Res<()> {
+    let _ = ui.region.send((at, scale));
     let stream = Stream::open(at, scale)?;
-    let args = pipeline(&stream, out);
-    let child = Command::new("gst-launch-1.0").args(&args).spawn()?;
+    let mut child = Command::new("gst-launch-1.0").args(pipeline(&stream, out)).spawn()?;
     std::fs::write(pidfile(), child.id().to_string())?;
 
-    // The encoder's exit ends the process; until then the main thread shows the region frame.
-    let out = out.to_path_buf();
-    std::thread::spawn(move || {
-        let code = finish(child, &out).map_or_else(|e| { eprintln!("loupe: {e}"); 1 }, |()| 0);
-        std::process::exit(code); // also drops the stream and frame surface with the connection
-    });
-    const B: f32 = 3.; // frame thickness in points, drawn just outside the streamed region
-    let outer = at.expand(B);
-    let px = [(outer.width() * scale).round() as u32, (outer.height() * scale).round() as u32];
-    let [x, y, w, h] = [outer.min.x, outer.min.y, outer.width(), outer.height()].map(|v| v.round() as i32);
-    crate::layer::run(px, crate::layer::Place::Frame([x, y, w, h]), |_| (), |ui, _| {
-        let stroke = egui::Stroke::new(2., egui::Color32::from_rgb(230, 40, 40));
-        ui.painter().rect_stroke(ui.max_rect(), 0., stroke, egui::StrokeKind::Inside);
-        crate::layer::Step::Continue
-    })?;
-    let _keep_streaming = stream;
-    loop {
-        std::thread::park(); // the frame was closed by the compositor; keep waiting for the encoder
+    let mut signalled = false;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if !signalled && ui.action.load(Ordering::Relaxed) != RUNNING {
+            // SIGINT makes gst-launch -e finish the MP4 instead of truncating it.
+            Command::new("kill").args(["-INT", &child.id().to_string()]).status()?;
+            signalled = true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let _ = std::fs::remove_file(pidfile());
+    drop(stream);
+    if ui.action.load(Ordering::Relaxed) == CANCEL {
+        let _ = std::fs::remove_file(out);
+        return Ok(());
     }
+    if !status.success() {
+        return Err("gst-launch-1.0 failed (see its error above)".into());
+    }
+    crate::copy("text/uri-list", format!("{}\r\n", file_uri(out)).as_bytes())?;
+    notify("Recording saved", &out.display().to_string());
+    println!("{}", out.display());
+    Ok(())
+}
+
+/// Dims everything but the recorded region, frames it in red, and shows a clock with Stop/Cancel
+/// outside it (so none of it is recorded). Click-through except the toolbar.
+fn show_spotlight(gfx: &mut Gfx, at: egui::Rect, scale: f32, action: &AtomicU8) -> Res<()> {
+    let started = std::time::Instant::now();
+    gfx.run(Size::Scale(scale), Place::Passthrough, |_| (), |ui, _| {
+        let screen = ui.max_rect();
+        let p = ui.painter().clone();
+        let red = egui::Color32::from_rgb(230, 40, 40);
+        for band in crate::overlay::outside(screen, at) {
+            p.rect_filled(band, 0., egui::Color32::from_black_alpha(110));
+        }
+        p.rect_stroke(at, 0., egui::Stroke::new(2., red), egui::StrokeKind::Outside);
+
+        let bar = toolbar_rect(screen, at);
+        crate::layer::set_input_rect(ui.ctx(), bar);
+        p.rect_filled(bar, 6., egui::Color32::from_gray(30));
+        p.circle_filled(egui::pos2(bar.min.x + 16., bar.center().y), 6., red);
+        let secs = started.elapsed().as_secs();
+        let clock = format!("{:02}:{:02}", secs / 60, secs % 60);
+        p.text(egui::pos2(bar.min.x + 30., bar.center().y), egui::Align2::LEFT_CENTER, clock, egui::FontId::monospace(15.), egui::Color32::WHITE);
+        let button = |i: f32| egui::Rect::from_min_size(egui::pos2(bar.max.x - 156. + i * 78., bar.min.y + 5.), egui::vec2(72., bar.height() - 10.));
+        if ui.put(button(0.), egui::Button::new("Stop")).on_hover_text("Save the clip").clicked() {
+            action.store(STOP, Ordering::Relaxed);
+        }
+        if ui.put(button(1.), egui::Button::new("Cancel")).on_hover_text("Discard the clip").clicked() {
+            action.store(CANCEL, Ordering::Relaxed);
+        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250)); // the clock
+        if action.load(Ordering::Relaxed) == RUNNING { Step::Continue } else { Step::Done }
+    })?;
+    Ok(())
+}
+
+/// A 250x36 toolbar just below the region, else above it, else inside its bottom edge
+/// (a region filling the screen leaves nowhere unrecorded).
+fn toolbar_rect(screen: egui::Rect, at: egui::Rect) -> egui::Rect {
+    let size = egui::vec2(250., 36.);
+    let x = at.min.x.clamp(screen.min.x, (screen.max.x - size.x).max(screen.min.x));
+    let y = if at.max.y + 8. + size.y <= screen.max.y {
+        at.max.y + 8.
+    } else if at.min.y - 8. - size.y >= screen.min.y {
+        at.min.y - 8. - size.y
+    } else {
+        at.max.y - 8. - size.y
+    };
+    egui::Rect::from_min_size(egui::pos2(x, y), size)
 }
 
 /// A live KWin screencast of a region; dropping it ends the stream (with the connection).
@@ -107,18 +191,6 @@ fn pipeline(stream: &Stream, out: &Path) -> Vec<String> {
     args.extend(enc.iter().map(|s| s.to_string()));
     args.extend(["!", "h264parse", "!", "mp4mux", "!", "filesink", &format!("location={}", out.display())].map(String::from));
     args
-}
-
-fn finish(mut child: std::process::Child, out: &Path) -> Res<()> {
-    let status = child.wait();
-    let _ = std::fs::remove_file(pidfile());
-    if !status?.success() {
-        return Err("gst-launch-1.0 failed (see its error above)".into());
-    }
-    crate::copy("text/uri-list", format!("{}\r\n", file_uri(out)).as_bytes())?;
-    notify("Recording saved", &out.display().to_string());
-    println!("{}", out.display());
-    Ok(())
 }
 
 /// pipewiresrc's target-object wants the node's object.serial; KWin reports the node id, and ids get
@@ -206,6 +278,33 @@ mod tests {
         let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
         let _ = std::fs::remove_file(&out);
         assert!(size > 1000, "mp4 too small: {size} bytes");
+    }
+
+    /// Needs a live session: `cargo test -- --ignored`. Shows the spotlight for ~1 s, then cancels it.
+    #[test]
+    #[ignore]
+    fn spotlight_runs_and_closes_on_cancel() {
+        let action = Arc::new(AtomicU8::new(RUNNING));
+        let a = action.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+            a.store(CANCEL, Ordering::Relaxed);
+        });
+        let t = std::time::Instant::now();
+        let at = egui::Rect::from_min_size(egui::pos2(200., 200.), egui::vec2(400., 300.));
+        show_spotlight(&mut Gfx::new().unwrap(), at, 1., &action).unwrap();
+        let ms = t.elapsed().as_millis();
+        assert!((1000..1600).contains(&ms), "closed after {ms} ms"); // within a clock tick of Cancel
+    }
+
+    #[test]
+    fn toolbar_goes_below_then_above_then_inside() {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 800.));
+        let r = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
+        assert_eq!(toolbar_rect(screen, r(100., 100., 300., 200.)).min, egui::pos2(100., 308.));
+        assert_eq!(toolbar_rect(screen, r(100., 600., 300., 190.)).min, egui::pos2(100., 556.));
+        assert_eq!(toolbar_rect(screen, screen).min, egui::pos2(0., 756.));
+        assert_eq!(toolbar_rect(screen, r(900., 100., 100., 50.)).min.x, 750.); // kept on screen
     }
 
     #[test]

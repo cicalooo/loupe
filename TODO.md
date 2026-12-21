@@ -18,5 +18,5 @@
 - [x] M3 `loupe pin`: region floats above windows in place; drag, Ctrl+C, Esc/right-click.
 - [x] M3 auto-redact (R in annotate): OCR word boxes, pixelate emails/IPs/keys/tokens/JWTs.
 - [x] M4 `loupe record`: region → KWin zkde_screencast → GStreamer H.264 MP4 (NVENC or openh264); run again to stop; file URI to clipboard.
-- [x] Recording indicator: click-through red frame just outside the streamed region.
+- [x] Recording spotlight: outside of the region stays dimmed, red frame, toolbar with clock + Stop/Cancel (outside the region, click-through elsewhere).
 - [ ] M4 follow-ups: GIF export.
