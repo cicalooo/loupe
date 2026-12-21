@@ -173,6 +173,9 @@ pub fn run<T>(px: [u32; 2], place: Place, setup: impl FnOnce(&egui::Context) -> 
     egl.make_current(display, None, None, None)?;
     egl.destroy_surface(display, egl_surface)?;
     egl.destroy_context(display, context)?;
+    // Mesa caches EGLDisplays by wl_display pointer; a later connection can reuse the address and get
+    // this display's stale state ("invalid object") unless it is terminated.
+    egl.terminate(display)?;
     drop(wl_egl);
     viewport.destroy();
     drop(st);
@@ -349,3 +352,18 @@ delegate_registry!(State);
 delegate_noop!(State: WpViewporter);
 delegate_noop!(State: WpViewport);
 smithay_client_toolkit::delegate_dispatch2!(State);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Needs a live Wayland session: `cargo test -- --ignored`. Opens two surfaces in turn, like
+    /// `loupe pin` (overlay, then pin); each frame is a readback, so nothing is ever shown.
+    #[test]
+    #[ignore]
+    fn two_surfaces_in_one_process() {
+        let readback = |_: &mut egui::Ui, _: &()| Step::Capture([0, 0, 1, 1]);
+        assert!(run([64, 64], Place::Fullscreen, |_| (), readback).unwrap().is_some());
+        assert!(run([64, 64], Place::Floating([0, 0, 64, 64]), |_| (), readback).unwrap().is_some());
+    }
+}
