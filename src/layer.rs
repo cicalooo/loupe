@@ -71,6 +71,8 @@ pub fn run<T>(px: [u32; 2], setup: impl FnOnce(&egui::Context) -> T, mut frame: 
         layer,
         cursor_shapes,
         shape_device: None,
+        enter_serial: None,
+        shape: Shape::Crosshair,
         logical: None,
         events: Vec::new(),
         mods: egui::Modifiers::NONE,
@@ -127,6 +129,7 @@ pub fn run<T>(px: [u32; 2], setup: impl FnOnce(&egui::Context) -> T, mut frame: 
         };
         raw.viewports.entry(ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
         let mut out = ctx.run_ui(raw, |ui| step = frame(ui, &assets));
+        st.set_cursor(out.platform_output.cursor_icon);
         let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
         let capture = if let Step::Capture(r) = step { Some(r) } else { None };
         painter.clear(px, if capture.is_some() { [0.; 4] } else { [0., 0., 0., 1.] });
@@ -171,6 +174,8 @@ struct State {
     layer: LayerSurface,
     cursor_shapes: Option<CursorShapeManager>,
     shape_device: Option<WpCursorShapeDeviceV1>,
+    enter_serial: Option<u32>, // cursor shapes may only be set with the latest enter serial
+    shape: Shape,
     logical: Option<[u32; 2]>,
     events: Vec<Event>,
     mods: egui::Modifiers,
@@ -193,8 +198,9 @@ impl PointerHandler for State {
             let pos = pos2(e.position.0 as f32, e.position.1 as f32);
             match e.kind {
                 PointerEventKind::Enter { serial } => {
+                    self.enter_serial = Some(serial);
                     if let Some(d) = &self.shape_device {
-                        d.set_shape(serial, Shape::Crosshair);
+                        d.set_shape(serial, self.shape);
                     }
                     self.events.push(Event::PointerMoved(pos));
                 }
@@ -217,6 +223,26 @@ impl PointerHandler for State {
 }
 
 impl State {
+    fn set_cursor(&mut self, icon: egui::CursorIcon) {
+        use egui::CursorIcon as C;
+        let shape = match icon {
+            C::ResizeHorizontal | C::ResizeEast | C::ResizeWest => Shape::EwResize,
+            C::ResizeVertical | C::ResizeNorth | C::ResizeSouth => Shape::NsResize,
+            C::ResizeNwSe | C::ResizeNorthWest | C::ResizeSouthEast => Shape::NwseResize,
+            C::ResizeNeSw | C::ResizeNorthEast | C::ResizeSouthWest => Shape::NeswResize,
+            C::Move | C::Grab | C::Grabbing => Shape::Move,
+            C::Text => Shape::Text,
+            C::PointingHand => Shape::Pointer,
+            _ => Shape::Crosshair,
+        };
+        if shape != self.shape {
+            self.shape = shape;
+            if let (Some(d), Some(serial)) = (&self.shape_device, self.enter_serial) {
+                d.set_shape(serial, shape);
+            }
+        }
+    }
+
     fn key(&mut self, event: &KeyEvent, pressed: bool) {
         let key = match event.keysym {
             Keysym::Escape => Some(egui::Key::Escape),

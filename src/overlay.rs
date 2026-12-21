@@ -40,6 +40,7 @@ pub fn select(img: &RgbaImage, annotate: bool) -> Result<Option<Selection>, Box<
     let (mut tool, mut marks, mut drag, mut toolbar) = (Tool::Arrow, Vec::<Mark>::new(), None::<Pos2>, Rect::NOTHING);
     let (mut finishing, mut result) = (false, None::<Crop>);
     let mut typing: Option<(Pos2, String)> = None; // text mark being typed; owns the keyboard
+    let mut grab: Option<([bool; 4], Rect, Pos2)> = None; // selection edges being dragged, start rect, start pos
 
     let pixels = layer::run(
         size,
@@ -54,7 +55,7 @@ pub fn select(img: &RgbaImage, annotate: bool) -> Result<Option<Selection>, Box<
             let (origin, now, pressed, released) =
                 ui.input(|i| (i.pointer.press_origin(), i.pointer.latest_pos(), i.pointer.primary_pressed(), i.pointer.primary_released()));
             let key = |k: Key| ui.input(|i| i.key_pressed(k));
-            let ctrl = ui.input(|i| i.modifiers.ctrl);
+            let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
 
             if finishing {
                 // Readback frame: only vector marks on transparent; pixelation is applied on the CPU.
@@ -71,7 +72,7 @@ pub fn select(img: &RgbaImage, annotate: bool) -> Result<Option<Selection>, Box<
             let dim = Color32::from_black_alpha(110);
             let border = Stroke::new(1.5, Color32::from_rgb(80, 170, 255));
 
-            let Some(s) = sel else {
+            let Some(mut s) = sel else {
                 if origin.is_some() {
                     start = origin;
                 }
@@ -129,8 +130,27 @@ pub fn select(img: &RgbaImage, annotate: bool) -> Result<Option<Selection>, Box<
                 commit(&mut typing, &mut marks); // clicking anywhere ends the text being typed
             }
 
+            // Resize by edges/corners, Shift+drag to move. Marks stay put: they belong to the screen content.
+            let hover = now.filter(|q| !toolbar.contains(*q)).and_then(|q| if shift && s.contains(q) { Some([true; 4]) } else { grip(s, q) });
+            if let Some(e) = grab.map(|g| g.0).or(hover) {
+                ui.ctx().set_cursor_icon(cursor_for(e));
+            }
+            if pressed && drag.is_none() && typing.is_none() {
+                if let Some(e) = hover {
+                    grab = Some((e, s, now.unwrap()));
+                }
+            }
+            if let (Some((e, s0, at)), Some(q)) = (grab, now) {
+                s = move_edges(s0, e, q - at, screen);
+                if released {
+                    s = to_px(s).map(to_pt).unwrap_or(s0); // snap to pixels; a collapsed rect reverts
+                    grab = None;
+                }
+                sel = Some(s);
+            }
+
             let inside = |q: Pos2| s.contains(q) && !toolbar.contains(q);
-            if pressed && now.is_some_and(inside) {
+            if pressed && grab.is_none() && now.is_some_and(inside) {
                 let q = now.unwrap();
                 if tool == Tool::Number {
                     let n = marks.iter().filter(|m| matches!(m, Mark::Number(..))).count() + 1;
@@ -255,6 +275,41 @@ fn draw(p: &egui::Painter, m: &Mark) {
     }
 }
 
+/// Which selection edges (left, top, right, bottom) a point grabs; None away from the border.
+fn grip(s: Rect, q: Pos2) -> Option<[bool; 4]> {
+    const TOL: f32 = 6.;
+    if !s.expand(TOL).contains(q) {
+        return None;
+    }
+    let e = [(q.x - s.min.x).abs() < TOL, (q.y - s.min.y).abs() < TOL, (q.x - s.max.x).abs() < TOL, (q.y - s.max.y).abs() < TOL];
+    e.contains(&true).then_some(e)
+}
+
+/// Shifts the grabbed edges of `s0` by `d`; all four edges means move, kept on `screen`.
+fn move_edges(s0: Rect, e: [bool; 4], mut d: Vec2, screen: Rect) -> Rect {
+    if e == [true; 4] {
+        d.x = d.x.clamp(screen.min.x - s0.min.x, screen.max.x - s0.max.x);
+        d.y = d.y.clamp(screen.min.y - s0.min.y, screen.max.y - s0.max.y);
+    }
+    let mut r = s0;
+    if e[0] { r.min.x += d.x }
+    if e[1] { r.min.y += d.y }
+    if e[2] { r.max.x += d.x }
+    if e[3] { r.max.y += d.y }
+    Rect::from_two_pos(r.min, r.max).intersect(screen) // dragging past the opposite edge flips instead of inverting
+}
+
+fn cursor_for(e: [bool; 4]) -> egui::CursorIcon {
+    use egui::CursorIcon as C;
+    match e {
+        [true, true, true, true] => C::Move,
+        [true, true, false, false] | [false, false, true, true] => C::ResizeNwSe,
+        [true, false, false, true] | [false, true, true, false] => C::ResizeNeSw,
+        [true, false, false, false] | [false, false, true, false] => C::ResizeHorizontal,
+        _ => C::ResizeVertical,
+    }
+}
+
 /// The four bands of `screen` not covered by `s`.
 fn outside(screen: Rect, s: Rect) -> [Rect; 4] {
     let s = s.intersect(screen);
@@ -278,6 +333,21 @@ pub fn to_pixels(a: Pos2, b: Pos2, scale: f32, [w, h]: [u32; 2]) -> Option<Crop>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grips_and_edge_moves() {
+        let s = Rect::from_min_max(pos2(100., 100.), pos2(200., 150.));
+        let screen = Rect::from_min_max(pos2(0., 0.), pos2(300., 300.));
+        assert_eq!(grip(s, pos2(150., 125.)), None); // interior
+        assert_eq!(grip(s, pos2(50., 50.)), None); // far outside
+        assert_eq!(grip(s, pos2(202., 101.)), Some([false, true, true, false])); // top-right corner
+        assert_eq!(grip(s, pos2(97., 125.)), Some([true, false, false, false])); // left edge
+        // resize right edge; drag left past the left edge flips
+        assert_eq!(move_edges(s, [false, false, true, false], vec2(30., 0.), screen), Rect::from_min_max(pos2(100., 100.), pos2(230., 150.)));
+        assert_eq!(move_edges(s, [false, false, true, false], vec2(-150., 0.), screen), Rect::from_min_max(pos2(50., 100.), pos2(100., 150.)));
+        // move is clamped to the screen
+        assert_eq!(move_edges(s, [true; 4], vec2(500., -500.), screen), Rect::from_min_max(pos2(200., 0.), pos2(300., 50.)));
+    }
 
     #[test]
     fn maps_points_to_pixels_at_common_scales() {
