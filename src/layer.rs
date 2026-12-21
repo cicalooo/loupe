@@ -45,9 +45,17 @@ pub enum Step {
     Capture([u32; 4]),
 }
 
-/// Shows a fullscreen overlay on the active output, rendered at `px` physical pixels.
+/// Where the surface goes on the active output.
+pub enum Place {
+    /// Fullscreen overlay above everything, grabbing the keyboard.
+    Fullscreen,
+    /// Logical x, y, w, h above normal windows; keyboard on click. Moved by `ViewportCommand::OuterPosition`.
+    Floating([i32; 4]),
+}
+
+/// Shows an egui surface on the active output, rendered at `px` physical pixels.
 /// `setup` runs once (load textures); `frame` runs per repaint with its result and says what to do next.
-pub fn run<T>(px: [u32; 2], setup: impl FnOnce(&egui::Context) -> T, mut frame: impl FnMut(&mut egui::Ui, &T) -> Step) -> Res<Option<Vec<u8>>> {
+pub fn run<T>(px: [u32; 2], place: Place, setup: impl FnOnce(&egui::Context) -> T, mut frame: impl FnMut(&mut egui::Ui, &T) -> Step) -> Res<Option<Vec<u8>>> {
     let conn = Connection::connect_to_env()?;
     let (globals, mut queue) = registry_queue_init(&conn)?;
     let qh = queue.handle();
@@ -58,10 +66,23 @@ pub fn run<T>(px: [u32; 2], setup: impl FnOnce(&egui::Context) -> T, mut frame: 
 
     let surface = compositor.create_surface(&qh);
     let viewport = viewporter.get_viewport(&surface, &qh, ());
-    let layer = layer_shell.create_layer_surface(&qh, surface, Layer::Overlay, Some("utility"), None);
-    layer.set_anchor(Anchor::all());
-    layer.set_exclusive_zone(-1);
-    layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+    let layer = match place {
+        Place::Fullscreen => {
+            let l = layer_shell.create_layer_surface(&qh, surface, Layer::Overlay, Some("utility"), None);
+            l.set_anchor(Anchor::all());
+            l.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+            l
+        }
+        Place::Floating([x, y, w, h]) => {
+            let l = layer_shell.create_layer_surface(&qh, surface, Layer::Top, Some("utility"), None);
+            l.set_anchor(Anchor::TOP | Anchor::LEFT);
+            l.set_margin(y, 0, 0, x);
+            l.set_size(w.max(1) as u32, h.max(1) as u32);
+            l.set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
+            l
+        }
+    };
+    layer.set_exclusive_zone(-1); // ignore panels' reserved space: margins are screen coordinates
     layer.commit();
 
     let mut st = State {
@@ -130,6 +151,11 @@ pub fn run<T>(px: [u32; 2], setup: impl FnOnce(&egui::Context) -> T, mut frame: 
         raw.viewports.entry(ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
         let mut out = ctx.run_ui(raw, |ui| step = frame(ui, &assets));
         st.set_cursor(out.platform_output.cursor_icon);
+        for cmd in out.viewport_output.get(&ViewportId::ROOT).map_or(&[][..], |v| &v.commands) {
+            if let egui::ViewportCommand::OuterPosition(p) = cmd {
+                st.layer.set_margin(p.y.round() as i32, 0, 0, p.x.round() as i32);
+            }
+        }
         let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
         let capture = if let Step::Capture(r) = step { Some(r) } else { None };
         painter.clear(px, if capture.is_some() { [0.; 4] } else { [0., 0., 0., 1.] });

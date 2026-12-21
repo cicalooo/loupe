@@ -8,7 +8,7 @@ Terminal=false
 Categories=Utility;
 # KWin grants ScreenShot2 only to a caller whose exe matches this file's Exec path.
 X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2
-Actions=Region;Annotate;OCR;Full;
+Actions=Region;Annotate;OCR;Pin;Full;
 
 [Desktop Action Region]
 Name=Capture Region
@@ -21,6 +21,10 @@ Exec=@BIN@ annotate
 [Desktop Action OCR]
 Name=Copy Text from Region
 Exec=@BIN@ ocr
+
+[Desktop Action Pin]
+Name=Pin Region
+Exec=@BIN@ pin
 
 [Desktop Action Full]
 Name=Capture Active Screen

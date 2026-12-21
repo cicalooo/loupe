@@ -7,6 +7,8 @@ use image::RgbaImage;
 
 pub struct Selection {
     pub crop: Crop,
+    /// The same selection in logical points on the output (for placing a pin over it).
+    pub at: Rect,
     /// Absolute pixel rects to pixelate (before compositing `marks`).
     pub pixelate: Vec<Crop>,
     /// Premultiplied RGBA markup layer the size of `crop`; None when nothing was drawn.
@@ -38,12 +40,13 @@ pub fn select(img: &RgbaImage, annotate: bool) -> Result<Option<Selection>, Box<
     let mut start: Option<Pos2> = None; // egui clears press_origin on the release frame, so keep our own
     let mut sel: Option<Rect> = None; // annotate: the confirmed selection, in points
     let (mut tool, mut marks, mut drag, mut toolbar) = (Tool::Arrow, Vec::<Mark>::new(), None::<Pos2>, Rect::NOTHING);
-    let (mut finishing, mut result) = (false, None::<Crop>);
+    let (mut finishing, mut result, mut placed) = (false, None::<Crop>, Rect::NOTHING);
     let mut typing: Option<(Pos2, String)> = None; // text mark being typed; owns the keyboard
     let mut grab: Option<([bool; 4], Rect, Pos2)> = None; // selection edges being dragged, start rect, start pos
 
     let pixels = layer::run(
         size,
+        layer::Place::Fullscreen,
         |ctx| ctx.load_texture("shot", image, egui::TextureOptions::NEAREST),
         |ui, tex| {
             let screen = ui.max_rect();
@@ -89,6 +92,7 @@ pub fn select(img: &RgbaImage, annotate: bool) -> Result<Option<Selection>, Box<
                 if released {
                     start = None; // a stray click just restarts the selection
                     if let Some(crop) = r.and_then(to_px) {
+                        placed = to_pt(crop);
                         if !annotate {
                             result = Some(crop);
                             return Step::Done;
@@ -232,6 +236,7 @@ pub fn select(img: &RgbaImage, annotate: bool) -> Result<Option<Selection>, Box<
             if done {
                 commit(&mut typing, &mut marks);
                 result = to_px(s);
+                placed = s;
                 finishing = true;
                 ui.ctx().request_repaint(); // the next frame is the transparent readback
             }
@@ -240,6 +245,7 @@ pub fn select(img: &RgbaImage, annotate: bool) -> Result<Option<Selection>, Box<
     )?;
     Ok(result.map(|crop| Selection {
         crop,
+        at: placed,
         pixelate: marks.iter().filter_map(|m| if let Mark::Pixelate(c, ..) = m { Some(*c) } else { None }).collect(),
         marks: pixels,
     }))

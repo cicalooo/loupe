@@ -12,5 +12,6 @@
 - [x] Text tool (T): click, type, Enter or click elsewhere commits, Esc drops it.
 - [x] Resize the selection by its edges/corners, Shift+drag to move; cursor shows the grip.
 - [ ] Later: text formatting, colour/width picker.
-- M3 pin window, redaction presets.
+- [x] M3 `loupe pin`: region floats above windows in place; drag, Ctrl+C, Esc/right-click.
+- [ ] M3 redaction presets.
 - M4 PipeWire clips.

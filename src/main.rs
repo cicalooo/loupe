@@ -2,6 +2,7 @@ mod capture;
 mod layer;
 mod markup;
 mod overlay;
+mod pin;
 
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ExtendedColorType, GrayImage, ImageEncoder, RgbaImage};
@@ -11,11 +12,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: loupe [region|annotate|ocr|full]";
+const USAGE: &str = "usage: loupe [region|annotate|ocr|pin|full]";
 
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "region".into());
-    if !matches!(mode.as_str(), "region" | "annotate" | "ocr" | "full") {
+    if !matches!(mode.as_str(), "region" | "annotate" | "ocr" | "pin" | "full") {
         eprintln!("{USAGE}");
         std::process::exit(2);
     }
@@ -28,6 +29,7 @@ fn main() {
 fn run(mode: &str) -> Res<()> {
     let shot = capture::active_screen()?;
     let mut img = RgbaImage::from_raw(shot.width, shot.height, shot.rgba).ok_or("capture size mismatch")?;
+    let mut at = None;
     if mode != "full" {
         let Some(sel) = overlay::select(&img, mode == "annotate")? else {
             return Ok(()); // cancelled
@@ -35,6 +37,7 @@ fn run(mode: &str) -> Res<()> {
         for r in sel.pixelate {
             markup::pixelate(&mut img, r);
         }
+        at = Some(sel.at);
         let (x, y, w, h) = sel.crop;
         img = image::imageops::crop_imm(&img, x, y, w, h).to_image();
         if let Some(layer) = sel.marks {
@@ -54,6 +57,9 @@ fn run(mode: &str) -> Res<()> {
         return copy("text/plain;charset=utf-8", text.as_bytes());
     }
     let png = encode_png(&img, img.width(), img.height(), ExtendedColorType::Rgba8)?;
+    if let (Some(at), "pin") = (at, mode) {
+        return pin::show(&img, at, &png);
+    }
     let home = std::env::var("HOME")?;
     let config = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| format!("{home}/.config"));
     let user_dirs = std::fs::read_to_string(format!("{config}/user-dirs.dirs")).ok();
@@ -96,7 +102,7 @@ fn ocr_prep(img: &RgbaImage) -> GrayImage {
 }
 
 /// wl-copy forks to keep serving the clipboard after we exit, so its stdout must not be a pipe we wait on.
-fn copy(mime: &str, data: &[u8]) -> Res<()> {
+pub fn copy(mime: &str, data: &[u8]) -> Res<()> {
     run_with_stdin("wl-copy", &["--type", mime], data, Stdio::null()).map(drop)
 }
 
