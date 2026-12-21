@@ -42,6 +42,7 @@ pub fn stop_running() -> bool {
 const RUNNING: u8 = 0;
 const STOP: u8 = 1;
 const CANCEL: u8 = 2;
+const GIF: u8 = 3;
 
 /// The recording UI, warmed up on its own thread while the user is still selecting so the dim
 /// carries straight over from the selection overlay.
@@ -95,9 +96,29 @@ pub fn start(ui: Spotlight, at: egui::Rect, scale: f32, out: &Path) -> Res<()> {
     if !status.success() {
         return Err("gst-launch-1.0 failed (see its error above)".into());
     }
-    crate::copy("text/uri-list", format!("{}\r\n", file_uri(out)).as_bytes())?;
-    notify("Recording saved", &out.display().to_string());
-    println!("{}", out.display());
+    let gif = out.with_extension("gif");
+    let saved = if ui.action.load(Ordering::Relaxed) == GIF {
+        to_gif(out, &gif)?;
+        std::fs::remove_file(out)?;
+        gif.as_path()
+    } else {
+        out
+    };
+    crate::copy("text/uri-list", format!("{}\r\n", file_uri(saved)).as_bytes())?;
+    notify("Recording saved", &saved.display().to_string());
+    println!("{}", saved.display());
+    Ok(())
+}
+
+/// MP4 → GIF at 15 fps with a per-clip palette (palettegen/paletteuse keeps UI text crisp; the
+/// default 256-colour web palette smears it). Only changed rectangles are re-dithered between frames.
+fn to_gif(mp4: &Path, gif: &Path) -> Res<()> {
+    let filter = "fps=15,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle";
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-v", "error", "-y", "-i"]).arg(mp4).args(["-vf", filter]).arg(gif);
+    if !cmd.status().map_err(|e| format!("ffmpeg: {e}"))?.success() {
+        return Err(format!("ffmpeg could not convert {} to GIF", mp4.display()).into());
+    }
     Ok(())
 }
 
@@ -121,12 +142,11 @@ fn show_spotlight(gfx: &mut Gfx, at: egui::Rect, scale: f32, action: &AtomicU8) 
         let secs = started.elapsed().as_secs();
         let clock = format!("{:02}:{:02}", secs / 60, secs % 60);
         p.text(egui::pos2(bar.min.x + 30., bar.center().y), egui::Align2::LEFT_CENTER, clock, egui::FontId::monospace(15.), egui::Color32::WHITE);
-        let button = |i: f32| egui::Rect::from_min_size(egui::pos2(bar.max.x - 156. + i * 78., bar.min.y + 5.), egui::vec2(72., bar.height() - 10.));
-        if ui.put(button(0.), egui::Button::new("Stop")).on_hover_text("Save the clip").clicked() {
-            action.store(STOP, Ordering::Relaxed);
-        }
-        if ui.put(button(1.), egui::Button::new("Cancel")).on_hover_text("Discard the clip").clicked() {
-            action.store(CANCEL, Ordering::Relaxed);
+        let button = |i: f32| egui::Rect::from_min_size(egui::pos2(bar.max.x - 234. + i * 78., bar.min.y + 5.), egui::vec2(72., bar.height() - 10.));
+        for (i, (label, hint, act)) in [("Stop", "Save as MP4", STOP), ("GIF", "Save as GIF", GIF), ("Cancel", "Discard the clip", CANCEL)].into_iter().enumerate() {
+            if ui.put(button(i as f32), egui::Button::new(label)).on_hover_text(hint).clicked() {
+                action.store(act, Ordering::Relaxed);
+            }
         }
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250)); // the clock
         if action.load(Ordering::Relaxed) == RUNNING { Step::Continue } else { Step::Done }
@@ -134,10 +154,10 @@ fn show_spotlight(gfx: &mut Gfx, at: egui::Rect, scale: f32, action: &AtomicU8) 
     Ok(())
 }
 
-/// A 250x36 toolbar just below the region, else above it, else inside its bottom edge
+/// A 330x36 toolbar just below the region, else above it, else inside its bottom edge
 /// (a region filling the screen leaves nowhere unrecorded).
 fn toolbar_rect(screen: egui::Rect, at: egui::Rect) -> egui::Rect {
-    let size = egui::vec2(250., 36.);
+    let size = egui::vec2(330., 36.);
     let x = at.min.x.clamp(screen.min.x, (screen.max.x - size.x).max(screen.min.x));
     let y = if at.max.y + 8. + size.y <= screen.max.y {
         at.max.y + 8.
@@ -304,7 +324,27 @@ mod tests {
         assert_eq!(toolbar_rect(screen, r(100., 100., 300., 200.)).min, egui::pos2(100., 308.));
         assert_eq!(toolbar_rect(screen, r(100., 600., 300., 190.)).min, egui::pos2(100., 556.));
         assert_eq!(toolbar_rect(screen, screen).min, egui::pos2(0., 756.));
-        assert_eq!(toolbar_rect(screen, r(900., 100., 100., 50.)).min.x, 750.); // kept on screen
+        assert_eq!(toolbar_rect(screen, r(900., 100., 100., 50.)).min.x, 670.); // kept on screen
+    }
+
+    /// Needs gst-launch-1.0 and ffmpeg: `cargo test -- --ignored`. Converts a synthetic test pattern.
+    #[test]
+    #[ignore]
+    fn converts_mp4_to_gif() {
+        let dir = std::env::temp_dir();
+        let (mp4, gif) = (dir.join(format!("loupe-gif-{}.mp4", std::process::id())), dir.join(format!("loupe-gif-{}.gif", std::process::id())));
+        let ok = Command::new("gst-launch-1.0")
+            .args(["-q", "videotestsrc", "num-buffers=30", "!", "video/x-raw,width=320,height=180,framerate=30/1", "!", "videoconvert"])
+            .args(["!", "openh264enc", "!", "h264parse", "!", "mp4mux", "!", "filesink", &format!("location={}", mp4.display())])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        to_gif(&mp4, &gif).unwrap();
+        let head = std::fs::read(&gif).unwrap();
+        let _ = (std::fs::remove_file(&mp4), std::fs::remove_file(&gif));
+        assert_eq!(&head[..6], b"GIF89a");
+        assert_eq!(u16::from_le_bytes([head[6], head[7]]), 320); // logical screen width
     }
 
     #[test]
