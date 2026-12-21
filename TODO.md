@@ -4,7 +4,6 @@
 - [x] Overlay played KWin's open/close window animation (scale/fade effects). Now a layer-shell
       surface scoped `utility`: the only type KWin 6.8 scale/fade/glide/fadingpopups/slidingpopups all skip (`notification` still slid in).
 - [ ] Active screen only; no cross-monitor drag (CaptureWorkspace + one layer surface per output).
-- [ ] Save dir ignores `XDG_PICTURES_DIR`.
 - [ ] OCR language fixed to `eng`.
 - [ ] Overlay input: no scroll or key repeat mapped (`src/layer.rs`).
 

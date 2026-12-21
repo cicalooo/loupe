@@ -54,8 +54,10 @@ fn run(mode: &str) -> Res<()> {
         return copy("text/plain;charset=utf-8", text.as_bytes());
     }
     let png = encode_png(&img, img.width(), img.height(), ExtendedColorType::Rgba8)?;
-    // shortcut: fixed dir, ignores XDG_PICTURES_DIR; read user-dirs.dirs if anyone relocates Pictures.
-    let dir = std::path::Path::new(&std::env::var("HOME")?).join("Pictures/Screenshots");
+    let home = std::env::var("HOME")?;
+    let config = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| format!("{home}/.config"));
+    let user_dirs = std::fs::read_to_string(format!("{config}/user-dirs.dirs")).ok();
+    let dir = pictures_dir(&home, user_dirs.as_deref()).join("Screenshots");
     std::fs::create_dir_all(&dir)?;
     let ts = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
     let path = dir.join(format!("loupe-{ts}.png"));
@@ -63,6 +65,17 @@ fn run(mode: &str) -> Res<()> {
     copy("image/png", &png)?;
     println!("{}", path.display());
     Ok(())
+}
+
+/// `XDG_PICTURES_DIR` from user-dirs.dirs (`"$HOME/..."` or absolute), else `~/Pictures`.
+fn pictures_dir(home: &str, user_dirs: Option<&str>) -> std::path::PathBuf {
+    user_dirs
+        .into_iter()
+        .flat_map(str::lines)
+        .find_map(|l| l.trim().strip_prefix("XDG_PICTURES_DIR="))
+        .map(|v| v.trim_matches('"').replace("$HOME", home))
+        .filter(|v| v.starts_with('/'))
+        .map_or_else(|| std::path::Path::new(home).join("Pictures"), Into::into)
 }
 
 fn encode_png(raw: &[u8], w: u32, h: u32, color: ExtendedColorType) -> Res<Vec<u8>> {
@@ -109,6 +122,15 @@ fn run_with_stdin(cmd: &str, args: &[&str], input: &[u8], stdout: Stdio) -> Res<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_dir_follows_user_dirs() {
+        let f = "# comment\nXDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_PICTURES_DIR=\"$HOME/Bilder\"\n";
+        assert_eq!(pictures_dir("/h", Some(f)), std::path::Path::new("/h/Bilder"));
+        assert_eq!(pictures_dir("/h", Some("XDG_PICTURES_DIR=\"/mnt/pics\"")), std::path::Path::new("/mnt/pics"));
+        assert_eq!(pictures_dir("/h", None), std::path::Path::new("/h/Pictures"));
+        assert_eq!(pictures_dir("/h", Some("XDG_PICTURES_DIR=\"rel\"")), std::path::Path::new("/h/Pictures"));
+    }
 
     #[test]
     fn ocr_prep_inverts_dark_backgrounds_and_upscales() {
