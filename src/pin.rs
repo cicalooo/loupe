@@ -1,7 +1,7 @@
 //! A captured region left floating above windows where it was taken.
 //! Drag to move, Ctrl+C copies, Esc or right-click closes.
 use crate::layer::{self, Place, Step};
-use egui::{pos2, Color32, CursorIcon, Key, Pos2, Rect, Stroke, StrokeKind, Vec2, ViewportCommand};
+use egui::{pos2, Color32, CursorIcon, Key, Pos2, Rect, Stroke, StrokeKind, ViewportCommand};
 use image::RgbaImage;
 
 pub fn show(img: &RgbaImage, at: Rect, png: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
@@ -31,18 +31,22 @@ pub fn show(img: &RgbaImage, at: Rect, png: &[u8]) -> Result<(), Box<dyn std::er
                     eprintln!("loupe: {e}");
                 }
             }
+            // Pointer coords are surface-local, so the offset from the grab point is the move. Only act on
+            // real motion: moving the surface triggers a repaint with no new events, and reusing the stale
+            // pointer position there would move it again every frame (runaway drift).
+            let (moved, gone) = ui.input(|i| {
+                let moved = i.events.iter().rev().find_map(|e| if let egui::Event::PointerMoved(q) = e { Some(*q) } else { None });
+                (moved, i.events.iter().any(|e| matches!(e, egui::Event::PointerGone)))
+            });
             if pressed {
                 grab = now;
             }
-            if !down {
+            if !down || gone {
                 grab = None;
             }
-            // Pointer coords are relative to the surface, so the offset from the grab point is the move.
-            // A motion event that predates the last move overshoots once; the next event corrects it.
-            if let (Some(g), Some(q)) = (grab, now) {
-                let d = q - g;
-                if d != Vec2::ZERO {
-                    pos += d;
+            if let (Some(g), Some(q)) = (grab, moved) {
+                if q != g {
+                    pos += q - g;
                     ui.ctx().send_viewport_cmd(ViewportCommand::OuterPosition(pos));
                 }
             }
