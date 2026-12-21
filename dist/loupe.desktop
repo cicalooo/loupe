@@ -1,0 +1,23 @@
+[Desktop Entry]
+Type=Application
+Name=Loupe
+Comment=Fast region screenshots and OCR
+Icon=accessories-screenshot
+Exec=@BIN@ region
+Terminal=false
+Categories=Utility;
+# KWin grants ScreenShot2 only to a caller whose exe matches this file's Exec path.
+X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2
+Actions=Region;OCR;Full;
+
+[Desktop Action Region]
+Name=Capture Region
+Exec=@BIN@ region
+
+[Desktop Action OCR]
+Name=Copy Text from Region
+Exec=@BIN@ ocr
+
+[Desktop Action Full]
+Name=Capture Active Screen
+Exec=@BIN@ full

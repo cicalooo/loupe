@@ -1,0 +1,13 @@
+[package]
+name = "loupe"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
+egui_glow = { version = "0.38", default-features = false }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+khronos-egl = { version = "6.0.0", features = ["static"] }
+smithay-client-toolkit = "0.21.1"
+wayland-egl = "0.32.11"
+zbus = "5"

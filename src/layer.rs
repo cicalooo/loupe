@@ -1,0 +1,270 @@
+//! Runs egui on a fullscreen wlr-layer-shell overlay instead of an xdg toplevel.
+//! KWin (6.8) maps layer-shell scope to window type, and layer surfaces are "unmanaged" to effects:
+//! scale/fade/glide skip them, fadingpopups animates every unmanaged window *except* utility ones,
+//! and slidingpopups needs an explicit slide hint. So scope "utility" is the one type nothing animates.
+use egui::{pos2, vec2, Event, Pos2, Rect, ViewportId};
+use egui_glow::glow;
+use khronos_egl as egl;
+use smithay_client_toolkit::{
+    compositor::{CompositorHandler, CompositorState},
+    delegate_registry,
+    output::{OutputHandler, OutputState},
+    reexports::{
+        client::{
+            delegate_noop,
+            globals::registry_queue_init,
+            protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface},
+            Connection, Proxy, QueueHandle,
+        },
+        protocols::wp::{
+            cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1},
+            viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
+        },
+    },
+    registry::{ProvidesRegistryState, RegistryState},
+    registry_handlers,
+    seat::{
+        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
+        pointer::{cursor_shape::CursorShapeManager, PointerEvent, PointerEventKind, PointerHandler},
+        Capability, SeatHandler, SeatState,
+    },
+    shell::{
+        wlr_layer::{Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface, LayerSurfaceConfigure},
+        WaylandSurface,
+    },
+};
+use std::sync::Arc;
+
+type Res<T> = Result<T, Box<dyn std::error::Error>>;
+
+/// Shows a fullscreen overlay on the active output, rendered at `px` physical pixels.
+/// `setup` runs once (load textures); `frame` runs per repaint with its result and returns true when done.
+pub fn run<T>(px: [u32; 2], setup: impl FnOnce(&egui::Context) -> T, mut frame: impl FnMut(&mut egui::Ui, &T) -> bool) -> Res<()> {
+    let conn = Connection::connect_to_env()?;
+    let (globals, mut queue) = registry_queue_init(&conn)?;
+    let qh = queue.handle();
+    let compositor = CompositorState::bind(&globals, &qh)?;
+    let layer_shell = LayerShell::bind(&globals, &qh).map_err(|e| format!("layer shell unavailable: {e}"))?;
+    let viewporter: WpViewporter = globals.bind(&qh, 1..=1, ())?;
+    let cursor_shapes = CursorShapeManager::bind(&globals, &qh).ok();
+
+    let surface = compositor.create_surface(&qh);
+    let viewport = viewporter.get_viewport(&surface, &qh, ());
+    let layer = layer_shell.create_layer_surface(&qh, surface, Layer::Overlay, Some("utility"), None);
+    layer.set_anchor(Anchor::all());
+    layer.set_exclusive_zone(-1);
+    layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+    layer.commit();
+
+    let mut st = State {
+        registry: RegistryState::new(&globals),
+        seats: SeatState::new(&globals, &qh),
+        outputs: OutputState::new(&globals, &qh),
+        layer,
+        cursor_shapes,
+        shape_device: None,
+        logical: None,
+        events: Vec::new(),
+        mods: egui::Modifiers::NONE,
+        closed: false,
+    };
+    while st.logical.is_none() {
+        queue.blocking_dispatch(&mut st)?;
+        if st.closed {
+            return Ok(());
+        }
+    }
+    let [lw, lh] = st.logical.unwrap();
+    // Buffer at capture resolution, scaled by the compositor to the logical size: pixel-exact at any scale.
+    viewport.set_destination(lw as i32, lh as i32);
+    let ppp = px[0] as f32 / lw as f32;
+
+    // EGL + glow on the layer surface.
+    let egl = egl::Instance::new(egl::Static);
+    let display = unsafe { egl.get_display(conn.backend().display_ptr() as egl::NativeDisplayType) }.ok_or("no EGL display")?;
+    egl.initialize(display)?;
+    egl.bind_api(egl::OPENGL_ES_API)?;
+    let attrs = [
+        egl::RED_SIZE, 8, egl::GREEN_SIZE, 8, egl::BLUE_SIZE, 8,
+        egl::SURFACE_TYPE, egl::WINDOW_BIT, egl::RENDERABLE_TYPE, egl::OPENGL_ES3_BIT, egl::NONE,
+    ];
+    let config = egl.choose_first_config(display, &attrs)?.ok_or("no EGL config")?;
+    let context = egl.create_context(display, config, None, &[egl::CONTEXT_MAJOR_VERSION, 3, egl::NONE])?;
+    let wl_egl = wayland_egl::WlEglSurface::new(st.layer.wl_surface().id(), px[0] as i32, px[1] as i32)?;
+    let egl_surface = unsafe { egl.create_window_surface(display, config, wl_egl.ptr() as egl::NativeWindowType, None)? };
+    egl.make_current(display, Some(egl_surface), Some(egl_surface), Some(context))?;
+    let gl = unsafe {
+        glow::Context::from_loader_function(|name| egl.get_proc_address(name).map_or(std::ptr::null(), |f| f as *const _))
+    };
+    let mut painter = egui_glow::Painter::new(Arc::new(gl), "", None, false)?;
+
+    let ctx = egui::Context::default();
+    let assets = setup(&ctx);
+    let mut done = false;
+    let mut repaint = true;
+    while !done && !st.closed {
+        if !repaint {
+            queue.blocking_dispatch(&mut st)?;
+            repaint = !st.events.is_empty();
+            if !repaint {
+                continue;
+            }
+        }
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(lw as f32, lh as f32))),
+            events: std::mem::take(&mut st.events),
+            focused: true,
+            ..Default::default()
+        };
+        raw.viewports.entry(ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+        let mut out = ctx.run_ui(raw, |ui| done |= frame(ui, &assets));
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        painter.clear(px, [0., 0., 0., 1.]);
+        painter.paint_and_update_textures(px, out.pixels_per_point, &prims, &mut out.textures_delta);
+        egl.swap_buffers(display, egl_surface)?;
+        repaint = out.viewport_output.get(&ViewportId::ROOT).is_some_and(|v| v.repaint_delay.is_zero());
+    }
+
+    // Unmap before the caller encodes/OCRs, so the overlay vanishes immediately.
+    painter.destroy();
+    egl.make_current(display, None, None, None)?;
+    egl.destroy_surface(display, egl_surface)?;
+    egl.destroy_context(display, context)?;
+    drop(wl_egl);
+    viewport.destroy();
+    drop(st);
+    conn.roundtrip()?;
+    Ok(())
+}
+
+struct State {
+    registry: RegistryState,
+    seats: SeatState,
+    outputs: OutputState,
+    layer: LayerSurface,
+    cursor_shapes: Option<CursorShapeManager>,
+    shape_device: Option<WpCursorShapeDeviceV1>,
+    logical: Option<[u32; 2]>,
+    events: Vec<Event>,
+    mods: egui::Modifiers,
+    closed: bool,
+}
+
+impl LayerShellHandler for State {
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) {
+        self.closed = true;
+    }
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface, c: LayerSurfaceConfigure, _: u32) {
+        // shortcut: the size is fixed after the first configure; output hotplug mid-selection is not handled.
+        self.logical.get_or_insert([c.new_size.0.max(1), c.new_size.1.max(1)]);
+    }
+}
+
+impl PointerHandler for State {
+    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        for e in events.iter().filter(|e| &e.surface == self.layer.wl_surface()) {
+            let pos = pos2(e.position.0 as f32, e.position.1 as f32);
+            match e.kind {
+                PointerEventKind::Enter { serial } => {
+                    if let Some(d) = &self.shape_device {
+                        d.set_shape(serial, Shape::Crosshair);
+                    }
+                    self.events.push(Event::PointerMoved(pos));
+                }
+                PointerEventKind::Leave { .. } => self.events.push(Event::PointerGone),
+                PointerEventKind::Motion { .. } => self.events.push(Event::PointerMoved(pos)),
+                PointerEventKind::Press { button, .. } | PointerEventKind::Release { button, .. } => {
+                    let button = match button {
+                        0x110 => egui::PointerButton::Primary, // BTN_LEFT
+                        0x111 => egui::PointerButton::Secondary,
+                        0x112 => egui::PointerButton::Middle,
+                        _ => continue,
+                    };
+                    let pressed = matches!(e.kind, PointerEventKind::Press { .. });
+                    self.events.push(Event::PointerButton { pos, button, pressed, modifiers: self.mods });
+                }
+                PointerEventKind::Axis { .. } => {} // shortcut: no scroll yet; map to Event::MouseWheel when markup needs it
+            }
+        }
+    }
+}
+
+impl State {
+    fn key(&mut self, event: &KeyEvent, pressed: bool) {
+        let key = match event.keysym {
+            Keysym::Escape => Some(egui::Key::Escape),
+            Keysym::Return | Keysym::KP_Enter => Some(egui::Key::Enter),
+            _ => None, // shortcut: only Esc/Enter mapped; extend for markup hotkeys
+        };
+        if let Some(key) = key {
+            self.events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: self.mods });
+        }
+        if let Some(t) = event.utf8.as_ref().filter(|t| pressed && !t.chars().any(char::is_control)) {
+            self.events.push(Event::Text(t.clone()));
+        }
+    }
+}
+
+impl KeyboardHandler for State {
+    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {}
+    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, e: KeyEvent) {
+        self.key(&e, true);
+    }
+    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, e: KeyEvent) {
+        self.key(&e, false);
+    }
+    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, m: Modifiers, _: RawModifiers, _: u32) {
+        self.mods = egui::Modifiers { alt: m.alt, ctrl: m.ctrl, shift: m.shift, mac_cmd: false, command: m.ctrl };
+        self.events.push(Event::ModifiersChanged(self.mods));
+    }
+}
+
+impl SeatHandler for State {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seats
+    }
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, cap: Capability) {
+        if cap == Capability::Keyboard {
+            _ = self.seats.get_keyboard(qh, &seat, None);
+        }
+        if cap == Capability::Pointer {
+            if let Ok(p) = self.seats.get_pointer(qh, &seat) {
+                self.shape_device = self.cursor_shapes.as_ref().map(|m| m.get_shape_device(&p, qh));
+            }
+        }
+    }
+    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, _: Capability) {}
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl CompositorHandler for State {
+    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
+    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+}
+
+impl OutputHandler for State {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.outputs
+    }
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+impl ProvidesRegistryState for State {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry
+    }
+    registry_handlers![OutputState, SeatState];
+}
+
+delegate_registry!(State);
+delegate_noop!(State: WpViewporter);
+delegate_noop!(State: WpViewport);
+smithay_client_toolkit::delegate_dispatch2!(State);
