@@ -6,9 +6,10 @@ Icon=accessories-screenshot
 Exec=@BIN@ region
 Terminal=false
 Categories=Utility;
-# KWin grants ScreenShot2 only to a caller whose exe matches this file's Exec path.
+# KWin grants these restricted interfaces only to a caller whose exe matches this file's Exec path.
 X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2
-Actions=Region;Annotate;OCR;Pin;Full;
+X-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1
+Actions=Region;Annotate;OCR;Pin;Record;Full;
 
 [Desktop Action Region]
 Name=Capture Region
@@ -25,6 +26,10 @@ Exec=@BIN@ ocr
 [Desktop Action Pin]
 Name=Pin Region
 Exec=@BIN@ pin
+
+[Desktop Action Record]
+Name=Record Region (again to stop)
+Exec=@BIN@ record
 
 [Desktop Action Full]
 Name=Capture Active Screen

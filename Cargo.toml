@@ -10,4 +10,5 @@ image = { version = "0.25.10", default-features = false, features = ["png"] }
 khronos-egl = { version = "6.0.0", features = ["static"] }
 smithay-client-toolkit = "0.21.1"
 wayland-egl = "0.32.11"
+wayland-protocols-plasma = { version = "0.3.12", features = ["client"] }
 zbus = "5"

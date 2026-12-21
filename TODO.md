@@ -14,4 +14,5 @@
 - [ ] Later: text formatting, colour/width picker.
 - [x] M3 `loupe pin`: region floats above windows in place; drag, Ctrl+C, Esc/right-click.
 - [x] M3 auto-redact (R in annotate): OCR word boxes, pixelate emails/IPs/keys/tokens/JWTs.
-- M4 PipeWire clips.
+- [x] M4 `loupe record`: region → KWin zkde_screencast → GStreamer H.264 MP4 (NVENC or openh264); run again to stop; file URI to clipboard.
+- [ ] M4 follow-ups: on-screen recording indicator, GIF export.

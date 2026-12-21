@@ -3,6 +3,7 @@ mod layer;
 mod markup;
 mod overlay;
 mod pin;
+mod record;
 mod redact;
 
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
@@ -13,11 +14,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: loupe [region|annotate|ocr|pin|full]";
+const USAGE: &str = "usage: loupe [region|annotate|ocr|pin|record|full]";
 
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "region".into());
-    if !matches!(mode.as_str(), "region" | "annotate" | "ocr" | "pin" | "full") {
+    if !matches!(mode.as_str(), "region" | "annotate" | "ocr" | "pin" | "record" | "full") {
         eprintln!("{USAGE}");
         std::process::exit(2);
     }
@@ -28,6 +29,9 @@ fn main() {
 }
 
 fn run(mode: &str) -> Res<()> {
+    if mode == "record" && record::stop_running() {
+        return Ok(()); // this invocation was the "stop" press
+    }
     let shot = capture::active_screen()?;
     let mut img = RgbaImage::from_raw(shot.width, shot.height, shot.rgba).ok_or("capture size mismatch")?;
     let mut at = None;
@@ -35,6 +39,10 @@ fn run(mode: &str) -> Res<()> {
         let Some(sel) = overlay::select(&img, mode == "annotate")? else {
             return Ok(()); // cancelled
         };
+        if mode == "record" {
+            let path = out_path("VIDEOS", "Videos", "Screencasts", "mp4")?;
+            return record::start(sel.at, sel.crop.2 as f32 / sel.at.width(), &path);
+        }
         for r in sel.pixelate {
             markup::pixelate(&mut img, r);
         }
@@ -61,28 +69,34 @@ fn run(mode: &str) -> Res<()> {
     if let (Some(at), "pin") = (at, mode) {
         return pin::show(&img, at, &png);
     }
-    let home = std::env::var("HOME")?;
-    let config = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| format!("{home}/.config"));
-    let user_dirs = std::fs::read_to_string(format!("{config}/user-dirs.dirs")).ok();
-    let dir = pictures_dir(&home, user_dirs.as_deref()).join("Screenshots");
-    std::fs::create_dir_all(&dir)?;
-    let ts = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
-    let path = dir.join(format!("loupe-{ts}.png"));
+    let path = out_path("PICTURES", "Pictures", "Screenshots", "png")?;
     std::fs::write(&path, &png)?;
     copy("image/png", &png)?;
     println!("{}", path.display());
     Ok(())
 }
 
-/// `XDG_PICTURES_DIR` from user-dirs.dirs (`"$HOME/..."` or absolute), else `~/Pictures`.
-fn pictures_dir(home: &str, user_dirs: Option<&str>) -> std::path::PathBuf {
+/// A new timestamped file path in `<XDG_<kind>_DIR>/<sub>/`, creating the folder.
+fn out_path(kind: &str, fallback: &str, sub: &str, ext: &str) -> Res<std::path::PathBuf> {
+    let home = std::env::var("HOME")?;
+    let config = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| format!("{home}/.config"));
+    let user_dirs = std::fs::read_to_string(format!("{config}/user-dirs.dirs")).ok();
+    let dir = user_dir(&home, user_dirs.as_deref(), kind, fallback).join(sub);
+    std::fs::create_dir_all(&dir)?;
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+    Ok(dir.join(format!("loupe-{ts}.{ext}")))
+}
+
+/// `XDG_<kind>_DIR` from user-dirs.dirs (`"$HOME/..."` or absolute), else `~/<fallback>`.
+fn user_dir(home: &str, user_dirs: Option<&str>, kind: &str, fallback: &str) -> std::path::PathBuf {
+    let key = format!("XDG_{kind}_DIR=");
     user_dirs
         .into_iter()
         .flat_map(str::lines)
-        .find_map(|l| l.trim().strip_prefix("XDG_PICTURES_DIR="))
+        .find_map(|l| l.trim().strip_prefix(key.as_str()))
         .map(|v| v.trim_matches('"').replace("$HOME", home))
         .filter(|v| v.starts_with('/'))
-        .map_or_else(|| std::path::Path::new(home).join("Pictures"), Into::into)
+        .map_or_else(|| std::path::Path::new(home).join(fallback), Into::into)
 }
 
 fn encode_png(raw: &[u8], w: u32, h: u32, color: ExtendedColorType) -> Res<Vec<u8>> {
@@ -131,12 +145,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pictures_dir_follows_user_dirs() {
+    fn user_dir_follows_user_dirs() {
         let f = "# comment\nXDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_PICTURES_DIR=\"$HOME/Bilder\"\n";
-        assert_eq!(pictures_dir("/h", Some(f)), std::path::Path::new("/h/Bilder"));
-        assert_eq!(pictures_dir("/h", Some("XDG_PICTURES_DIR=\"/mnt/pics\"")), std::path::Path::new("/mnt/pics"));
-        assert_eq!(pictures_dir("/h", None), std::path::Path::new("/h/Pictures"));
-        assert_eq!(pictures_dir("/h", Some("XDG_PICTURES_DIR=\"rel\"")), std::path::Path::new("/h/Pictures"));
+        let pics = |f| user_dir("/h", f, "PICTURES", "Pictures");
+        assert_eq!(pics(Some(f)), std::path::Path::new("/h/Bilder"));
+        assert_eq!(pics(Some("XDG_PICTURES_DIR=\"/mnt/pics\"")), std::path::Path::new("/mnt/pics"));
+        assert_eq!(pics(None), std::path::Path::new("/h/Pictures"));
+        assert_eq!(pics(Some("XDG_PICTURES_DIR=\"rel\"")), std::path::Path::new("/h/Pictures"));
+        assert_eq!(user_dir("/h", Some(f), "VIDEOS", "Videos"), std::path::Path::new("/h/Videos"));
     }
 
     #[test]
