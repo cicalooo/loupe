@@ -1,6 +1,7 @@
 //! Fullscreen freeze-frame. Drag to select; then a toolbar offers markup (arrows, boxes, numbered
 //! steps, pixelation, text, auto-redact), pin and record. Enter/Ctrl+C copies and saves, Esc cancels.
 //! With `instant`, releasing the drag confirms straight away (capture_on_release, pin/record/ocr modes).
+//! Before the drag a magnifier follows the cursor; C (or a click with `pick`) copies the colour under it.
 use crate::icons::{self, Icon};
 use crate::layer::{self, Step};
 use crate::markup::{self, Crop};
@@ -25,10 +26,11 @@ pub enum Action {
     Ocr,
     Pin,
     Record,
+    Color, // the crop is the 1×1 pixel under the cursor
 }
 
 impl Action {
-    pub const ALL: [Action; 4] = [Action::Save, Action::Ocr, Action::Pin, Action::Record];
+    pub const ALL: [Action; 5] = [Action::Save, Action::Ocr, Action::Pin, Action::Record, Action::Color];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -36,6 +38,7 @@ impl Action {
             Action::Ocr => "ocr",
             Action::Pin => "pin",
             Action::Record => "record",
+            Action::Color => "color",
         }
     }
 
@@ -158,7 +161,7 @@ enum Mark {
     Text(Pos2, String, Style),
 }
 
-pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool) -> Result<Option<Selection>, Box<dyn std::error::Error>> {
+pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool, pick: bool) -> Result<Option<Selection>, Box<dyn std::error::Error>> {
     let size = [img.width(), img.height()];
     let image = egui::ColorImage::from_rgba_unmultiplied([size[0] as usize, size[1] as usize], img.as_raw());
     let mut start: Option<Pos2> = None; // egui clears press_origin on the release frame, so keep our own
@@ -206,7 +209,12 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool) -> Result<Op
             let border = Stroke::new(1.5, Color32::from_rgb(80, 170, 255));
 
             let Some(mut s) = sel else {
-                if origin.is_some() {
+                let under = now.map(|q| pixel_at((q - off).to_vec2(), scale, size));
+                if let Some((x, y)) = under.filter(|_| (pick && released) || (key(Key::C) && !ctrl)) {
+                    (result, placed, action) = (Some((x, y, 1, 1)), to_pt((x, y, 1, 1)), Action::Color);
+                    return Step::Done;
+                }
+                if origin.is_some() && !pick {
                     start = origin;
                 }
                 let r = start.zip(now).map(|(a, b)| Rect::from_two_pos(a, b));
@@ -218,6 +226,9 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool) -> Result<Op
                         p.rect_stroke(r, 0., border, StrokeKind::Outside);
                     }
                     None => _ = p.rect_filled(screen, 0., dim),
+                }
+                if let (Some(q), Some(at)) = (now, under) {
+                    magnifier(&p, tex, img, screen, q, at);
                 }
                 if released {
                     start = None; // a stray click just restarts the selection
@@ -563,6 +574,44 @@ pub fn outside(screen: Rect, s: Rect) -> [Rect; 4] {
 
 /// Maps a selection in logical points (relative to the image's top-left) to a clamped pixel crop.
 /// `scale` is image pixels per point, so fractional scaling and native-resolution captures line up.
+/// The image pixel under a point `v` from the screen's top-left.
+fn pixel_at(v: Vec2, scale: f32, [w, h]: [u32; 2]) -> (u32, u32) {
+    let px = |v: f32, max: u32| ((v * scale).floor().max(0.) as u32).min(max - 1);
+    (px(v.x, w), px(v.y, h))
+}
+
+/// Zoomed pixels around image pixel `at` (under the cursor at `q`), the centre one outlined, and its
+/// colour and position. Sits below-right of the cursor, flipping away from screen edges.
+fn magnifier(p: &egui::Painter, tex: &TextureHandle, img: &RgbaImage, screen: Rect, q: Pos2, (x, y): (u32, u32)) {
+    const CELLS: i32 = 15; // odd, so one pixel is the centre
+    const CELL: f32 = 9.;
+    let side = CELLS as f32 * CELL;
+    let (gap, label_h) = (24., 22.);
+    let fits_x = q.x + gap + side <= screen.right();
+    let fits_y = q.y + gap + side + label_h <= screen.bottom();
+    let min = pos2(if fits_x { q.x + gap } else { q.x - gap - side }, if fits_y { q.y + gap } else { q.y - gap - side - label_h });
+    let bx = Rect::from_min_size(min, vec2(side, side));
+    p.rect_filled(bx, 0., Color32::BLACK);
+    // Only the part of the 15×15 window that lies on the image (clamped UVs would smear the edge).
+    let (w, h) = (img.width() as i32, img.height() as i32);
+    let half = CELLS / 2;
+    let (x0, y0) = (x as i32 - half, y as i32 - half);
+    let (vx0, vy0, vx1, vy1) = (x0.max(0), y0.max(0), (x0 + CELLS).min(w), (y0 + CELLS).min(h));
+    let dst = Rect::from_min_max(min + vec2((vx0 - x0) as f32, (vy0 - y0) as f32) * CELL, min + vec2((vx1 - x0) as f32, (vy1 - y0) as f32) * CELL);
+    let uv = Rect::from_min_max(pos2(vx0 as f32 / w as f32, vy0 as f32 / h as f32), pos2(vx1 as f32 / w as f32, vy1 as f32 / h as f32));
+    p.image(tex.id(), dst, uv, Color32::WHITE);
+    let centre = Rect::from_min_size(min + vec2(half as f32, half as f32) * CELL, vec2(CELL, CELL));
+    p.rect_stroke(centre, 0., Stroke::new(1., Color32::BLACK), StrokeKind::Outside);
+    p.rect_stroke(centre.expand(1.), 0., Stroke::new(1., Color32::WHITE), StrokeKind::Outside);
+    p.rect_stroke(bx, 0., Stroke::new(1., Color32::from_gray(160)), StrokeKind::Outside);
+    let [r, g, b, _] = img.get_pixel(x, y).0;
+    let label = Rect::from_min_size(bx.left_bottom(), vec2(side, label_h));
+    p.rect_filled(label, 0., Color32::from_black_alpha(220));
+    p.rect_filled(Rect::from_center_size(label.left_center() + vec2(11., 0.), vec2(12., 12.)), 2., Color32::from_rgb(r, g, b));
+    let text = format!("#{r:02x}{g:02x}{b:02x}  {x},{y}");
+    p.text(label.left_center() + vec2(22., 0.), Align2::LEFT_CENTER, text, FontId::monospace(12.), Color32::WHITE);
+}
+
 pub fn to_pixels(a: Pos2, b: Pos2, scale: f32, [w, h]: [u32; 2]) -> Option<Crop> {
     let px = |v: f32, max: u32| ((v * scale).round().max(0.) as u32).min(max);
     let (x0, x1) = (px(a.x.min(b.x), w), px(a.x.max(b.x), w));
@@ -573,6 +622,15 @@ pub fn to_pixels(a: Pos2, b: Pos2, scale: f32, [w, h]: [u32; 2]) -> Option<Crop>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pixel_under_cursor_is_floored_and_clamped() {
+        assert_eq!(pixel_at(vec2(10.6, 3.2), 1., [100, 50]), (10, 3));
+        assert_eq!(pixel_at(vec2(10.6, 3.2), 2., [100, 50]), (21, 6));
+        assert_eq!(pixel_at(vec2(10.5, 3.), 1.25, [100, 50]), (13, 3)); // fractional scale
+        assert_eq!(pixel_at(vec2(-4., 999.), 1., [100, 50]), (0, 49));
+        assert_eq!(pixel_at(vec2(100., 50.), 1., [100, 50]), (99, 49)); // the far edge is the last pixel
+    }
 
     #[test]
     fn style_round_trips_through_its_state_line() {

@@ -17,12 +17,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: loupe [region|annotate|ocr [LANGS]|pin|record|full|daemon]\n  LANGS: tesseract languages, e.g. eng+deu (default: tesseract's, eng)";
+const USAGE: &str = "usage: loupe [region|annotate|ocr [LANGS]|pin|record|color|full|daemon]\n  LANGS: tesseract languages, e.g. eng+deu (default: tesseract's, eng)";
 
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "region".into());
     let langs = std::env::args().nth(2);
-    let valid_mode = matches!(mode.as_str(), "region" | "annotate" | "ocr" | "pin" | "record" | "full" | "daemon");
+    let valid_mode = matches!(mode.as_str(), "region" | "annotate" | "ocr" | "pin" | "record" | "color" | "full" | "daemon");
     if !valid_mode || langs.as_deref().is_some_and(|l| mode != "ocr" || !valid_langs(l)) || std::env::args().nth(3).is_some() {
         eprintln!("{USAGE}");
         std::process::exit(2);
@@ -65,6 +65,12 @@ fn run(mode: &str, langs: Option<&str>) -> Res<()> {
         let spotlight = spotlight.unwrap_or_else(record::prepare);
         let path = out_path("VIDEOS", "Videos", "Screencasts", "mp4")?;
         return record::start(spotlight, at, img.width() as f32 / at.width(), &path);
+    }
+    if action == Action::Color {
+        let [r, g, b, _] = img.get_pixel(0, 0).0;
+        let hex = format!("#{r:02x}{g:02x}{b:02x}");
+        println!("{hex}");
+        return copy("text/plain;charset=utf-8", hex.as_bytes());
     }
     if action == Action::Ocr {
         let g = ocr_prep(&img);
@@ -135,13 +141,14 @@ pub fn select(gfx: &mut layer::Gfx, mode: &str) -> Res<Option<(RgbaImage, egui::
         "ocr" => Some(Action::Ocr),
         "pin" => Some(Action::Pin),
         "record" => Some(Action::Record),
+        "color" => Some(Action::Color),
         _ => None,
     };
     let instant = fixed.is_some() || (mode == "region" && config_flag(&read_config(), "capture_on_release"));
-    let Some(sel) = overlay::select(gfx, &img, instant)? else {
+    let Some(sel) = overlay::select(gfx, &img, instant, mode == "color")? else {
         return Ok(None);
     };
-    let action = fixed.unwrap_or(sel.action);
+    let action = if sel.action == Action::Color { Action::Color } else { fixed.unwrap_or(sel.action) }; // C works in every mode
     for r in sel.pixelate {
         markup::pixelate(&mut img, r);
     }

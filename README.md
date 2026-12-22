@@ -12,6 +12,7 @@ clipboard takes about 50 ms, against about 500 ms for Spectacle.
 ## Features
 
 - **Region capture.** The screen freezes and dims at once, with no compositor animation. Drag a region, then copy and save it with Enter or Ctrl+C.
+- **Magnifier and colour picker.** A zoomed pixel grid follows the cursor while you select, so edges land exactly. Press C to copy the colour under the cursor as `#rrggbb`.
 - **Markup:** arrows, boxes, numbered steps, pixelation and text. Each mark has its own colour, size and text style.
 - **Auto-redact.** One click pixelates email addresses, IP addresses, API keys and tokens that OCR finds in the selection.
 - **Copy text (OCR).** Runs Tesseract on the region and puts the text on the clipboard. It handles light-on-dark terminal text.
@@ -69,6 +70,7 @@ Each of its actions can get its own key:
 | Copy Text from Region | `loupe ocr` |
 | Pin Region | `loupe pin` |
 | Record Region (again to stop) | `loupe record` |
+| Pick Colour | `loupe color` |
 | Capture Active Screen | `loupe full` |
 
 ## Usage
@@ -79,6 +81,7 @@ loupe annotate       same, but always shows the toolbar, even with capture_on_re
 loupe ocr [LANGS]    drag → text to clipboard, e.g. `loupe ocr eng+deu`
 loupe pin            drag → floating pinned image
 loupe record         drag → record; run again (or press Stop) to finish
+loupe color          click a pixel → its hex colour to clipboard (C does this in any mode)
 loupe full           active screen → file + clipboard, no UI
 ```
 
