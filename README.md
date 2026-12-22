@@ -5,7 +5,7 @@ A fast screenshot, OCR and screen-recording tool for **KDE Plasma 6 on Wayland**
 Press a hotkey and the screen freezes, so you can select, mark up, copy text from, pin or record a region.
 loupe calls KWin's screenshot interface directly and keeps a small daemon running, so the overlay
 is up about 55 ms after the hotkey. On the author's machine a full-screen capture to file and
-clipboard takes about 50 ms, against about 500 ms for Spectacle.
+clipboard takes about 60 ms, against about 580 ms for Spectacle. `make bench` measures it on yours.
 
 <!-- Example image goes here. -->
 

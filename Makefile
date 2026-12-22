@@ -21,4 +21,8 @@ files:
 	sed 's|@BIN@|$(BIN)|' dist/loupe.desktop > $(DESTDIR)$(APPS)/loupe.desktop
 	sed 's|@BIN@|$(BIN)|' dist/loupe.service > $(DESTDIR)$(UNITS)/loupe.service
 
-.PHONY: install build files
+# Full-screen capture time, installed loupe vs Spectacle: make bench RUNS=10
+bench:
+	dist/bench.sh $(or $(RUNS),5)
+
+.PHONY: install build files bench
