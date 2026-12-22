@@ -24,3 +24,4 @@
 - [x] QR / barcode reading: toolbar button and `loupe qr` (zbarimg), text to clipboard.
 - [x] `loupe last`: re-capture the previous region (kept in `$XDG_RUNTIME_DIR/loupe-last`). Arrow keys nudge the selection.
 - [x] `loupe window`: KWin's interactive picker (CaptureInteractive kind 0), with title bar, no shadow. `--delay N`.
+- [x] loupe.conf output settings: `save_dir`, `format = png|jpg|webp`, `copy_only`.

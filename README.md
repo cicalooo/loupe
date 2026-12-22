@@ -160,6 +160,15 @@ capture_on_release = true
 # Show a notification after each screenshot, with Open and Show in folder buttons.
 # (Recordings always get one.)
 notify = true
+
+# Where screenshots go (default: your XDG Pictures folder/Screenshots). ~/ is expanded.
+save_dir = ~/Shots
+
+# File format: png (default), jpg (quality 92) or webp (lossless). The clipboard always gets PNG.
+format = webp
+
+# Only copy screenshots to the clipboard; don't save a file.
+copy_only = true
 ```
 
 loupe reads it on every capture, so you don't need to restart anything after editing it.

@@ -120,10 +120,24 @@ fn run(mode: &str, langs: Option<&str>, delay: u64) -> Res<()> {
     if let (Some(at), Action::Pin) = (at, action) {
         return pin::show(&img, at, &png);
     }
-    let path = out_path("PICTURES", "Pictures", "Screenshots", "png")?;
-    std::fs::write(&path, &png)?;
-    copy("image/png", &png)?;
-    if config_flag(&read_config(), "notify") {
+    let conf = read_config();
+    copy("image/png", &png)?; // PNG on the clipboard whatever the file format: what apps accept
+    if config_flag(&conf, "copy_only") {
+        return Ok(());
+    }
+    let (ext, file) = match config_value(&conf, "format").unwrap_or("png") {
+        "png" => ("png", png),
+        "jpg" | "jpeg" => ("jpg", encode_jpeg(&img)?),
+        "webp" => ("webp", encode_webp(&img)?),
+        f => return Err(format!("loupe.conf: unknown format {f:?} (png, jpg or webp)").into()),
+    };
+    let home = std::env::var("HOME")?;
+    let path = match config_value(&conf, "save_dir") {
+        Some(d) => timestamped(&expand_home(d, &home).ok_or("loupe.conf: save_dir must be absolute or start with ~/")?, ext)?,
+        None => out_path("PICTURES", "Pictures", "Screenshots", ext)?,
+    };
+    std::fs::write(&path, &file)?;
+    if config_flag(&conf, "notify") {
         record::notify_saved("Screenshot saved", &path.display().to_string(), &path); // the shot is its own icon
     }
     println!("{}", path.display());
@@ -135,10 +149,21 @@ fn out_path(kind: &str, fallback: &str, sub: &str, ext: &str) -> Res<std::path::
     let home = std::env::var("HOME")?;
     let config = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| format!("{home}/.config"));
     let user_dirs = std::fs::read_to_string(format!("{config}/user-dirs.dirs")).ok();
-    let dir = user_dir(&home, user_dirs.as_deref(), kind, fallback).join(sub);
-    std::fs::create_dir_all(&dir)?;
+    timestamped(&user_dir(&home, user_dirs.as_deref(), kind, fallback).join(sub), ext)
+}
+
+/// `<dir>/loupe-<unix ms>.<ext>`, creating `dir`.
+fn timestamped(dir: &std::path::Path, ext: &str) -> Res<std::path::PathBuf> {
+    std::fs::create_dir_all(dir)?;
     let ts = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
     Ok(dir.join(format!("loupe-{ts}.{ext}")))
+}
+
+/// `~/x` or `$HOME/x` under `home`, an absolute path as is; None for a relative one.
+fn expand_home(p: &str, home: &str) -> Option<std::path::PathBuf> {
+    let rest = p.strip_prefix("~/").or_else(|| p.strip_prefix("$HOME/"));
+    let p = rest.map_or_else(|| p.to_string(), |r| format!("{home}/{r}"));
+    p.starts_with('/').then(|| p.into())
 }
 
 /// `XDG_<kind>_DIR` from user-dirs.dirs (`"$HOME/..."` or absolute), else `~/<fallback>`.
@@ -217,18 +242,36 @@ fn read_config() -> String {
     std::fs::read_to_string(format!("{dir}/loupe/loupe.conf")).unwrap_or_default()
 }
 
-/// `key = true` (or yes/1/on) in `key = value` lines; `#` starts a comment.
-fn config_flag(conf: &str, key: &str) -> bool {
+/// The value of the last `key = value` line; `#` starts a comment.
+fn config_value<'a>(conf: &'a str, key: &str) -> Option<&'a str> {
     conf.lines()
         .filter_map(|l| l.split('#').next()?.split_once('='))
         .rfind(|(k, _)| k.trim() == key)
-        .is_some_and(|(_, v)| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "yes" | "1" | "on"))
+        .map(|(_, v)| v.trim())
+}
+
+/// `key = true` (or yes/1/on).
+fn config_flag(conf: &str, key: &str) -> bool {
+    config_value(conf, key).is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "1" | "on"))
 }
 
 fn encode_png(raw: &[u8], w: u32, h: u32, color: ExtendedColorType) -> Res<Vec<u8>> {
     let mut out = Vec::new();
     // Fast compression: encode time is on the hotkey's critical path; disk is cheap.
     PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Adaptive).write_image(raw, w, h, color)?;
+    Ok(out)
+}
+
+fn encode_jpeg(img: &RgbaImage) -> Res<Vec<u8>> {
+    let rgb: Vec<u8> = img.pixels().flat_map(|p| [p[0], p[1], p[2]]).collect(); // screens are opaque
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 92).write_image(&rgb, img.width(), img.height(), ExtendedColorType::Rgb8)?;
+    Ok(out)
+}
+
+fn encode_webp(img: &RgbaImage) -> Res<Vec<u8>> {
+    let mut out = Vec::new(); // lossless: the only WebP the image crate writes
+    image::codecs::webp::WebPEncoder::new_lossless(&mut out).write_image(img.as_raw(), img.width(), img.height(), ExtendedColorType::Rgba8)?;
     Ok(out)
 }
 
@@ -309,6 +352,27 @@ mod tests {
             assert_eq!(parse_crop(bad, (100, 100)), None, "{bad:?}");
         }
         assert!(!action_keeps_region(Action::Color) && action_keeps_region(Action::Save));
+    }
+
+    #[test]
+    fn reads_config_values_and_expands_home() {
+        let conf = "format = jpg # small\nsave_dir=~/Shots\nformat = webp\n";
+        assert_eq!(config_value(conf, "format"), Some("webp"));
+        assert_eq!(config_value(conf, "save_dir"), Some("~/Shots"));
+        assert_eq!(config_value(conf, "missing"), None);
+        assert_eq!(expand_home("~/Shots", "/h"), Some("/h/Shots".into()));
+        assert_eq!(expand_home("$HOME/a b", "/h"), Some("/h/a b".into()));
+        assert_eq!(expand_home("/mnt/x", "/h"), Some("/mnt/x".into()));
+        assert_eq!(expand_home("Shots", "/h"), None);
+    }
+
+    #[test]
+    fn encodes_jpeg_and_webp() {
+        let img = RgbaImage::from_pixel(8, 4, image::Rgba([10, 200, 30, 255]));
+        let jpg = encode_jpeg(&img).unwrap();
+        assert_eq!(&jpg[..3], &[0xFF, 0xD8, 0xFF]);
+        let webp = encode_webp(&img).unwrap();
+        assert!(webp.starts_with(b"RIFF") && &webp[8..12] == b"WEBP");
     }
 
     #[test]
