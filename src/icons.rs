@@ -16,6 +16,10 @@ pub enum Icon {
     Record,
     Save,
     Cancel,
+    Width(u8), // 0..3: a line of the matching stroke size
+    Sans,
+    Mono,
+    Label, // text on a filled background
 }
 
 const RED: Color32 = Color32::from_rgb(230, 40, 40);
@@ -32,6 +36,19 @@ pub fn button(ui: &mut Ui, icon: Icon, selected: bool, enabled: bool, hint: &str
     };
     paint(ui.painter(), icon, Rect::from_center_size(r.rect.center(), vec2(16., 16.)), color);
     r
+}
+
+/// A round colour swatch button; `selected` adds a ring.
+pub fn swatch(ui: &mut Ui, color: Color32, selected: bool, hint: &str) -> Response {
+    let r = ui.add(egui::Button::new("").selected(selected).min_size(vec2(24., 24.))).on_hover_text(hint);
+    ui.painter().circle(r.rect.center(), 7., color, Stroke::new(1., contrast(color).gamma_multiply(0.6)));
+    r
+}
+
+/// Black or white, whichever reads better on `c`.
+pub fn contrast(c: Color32) -> Color32 {
+    let l = 0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32;
+    if l > 150. { Color32::BLACK } else { Color32::WHITE }
 }
 
 /// Draws `icon` into the 16x16 box `b`.
@@ -91,6 +108,16 @@ pub fn paint(p: &Painter, icon: Icon, b: Rect, c: Color32) {
         }
         Icon::Record => _ = p.circle_filled(b.center(), 5.5, RED),
         Icon::Save => _ = p.add(Shape::line(vec![at(2.5, 8.5), at(6.5, 12.5), at(13.5, 4.)], Stroke::new(2., c))),
+        Icon::Width(i) => {
+            let w = [1.5, 3., 5.][i.min(2) as usize];
+            p.line_segment([at(2., 8.), at(14., 8.)], Stroke::new(w, c));
+        }
+        Icon::Sans => _ = p.text(b.center(), Align2::CENTER_CENTER, "Aa", FontId::proportional(11.), c),
+        Icon::Mono => _ = p.text(b.center(), Align2::CENTER_CENTER, "Aa", FontId::monospace(10.), c),
+        Icon::Label => {
+            p.rect_filled(Rect::from_min_max(at(1., 3.), at(15., 13.)), 2., c);
+            p.text(b.center(), Align2::CENTER_CENTER, "A", FontId::proportional(10.), contrast(c));
+        }
         Icon::Cancel => {
             line(&[(3.5, 3.5), (12.5, 12.5)]);
             line(&[(12.5, 3.5), (3.5, 12.5)]);
@@ -108,6 +135,7 @@ mod tests {
         let all = [
             Icon::Arrow, Icon::Box, Icon::Number, Icon::Pixelate, Icon::Text, Icon::Redact,
             Icon::Undo, Icon::Ocr, Icon::Pin, Icon::Record, Icon::Save, Icon::Cancel,
+            Icon::Width(0), Icon::Width(1), Icon::Width(2), Icon::Sans, Icon::Mono, Icon::Label,
         ];
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -125,5 +153,13 @@ mod tests {
             }
         });
         out.textures_delta.clear(); // font atlas upload nobody applies here
+    }
+
+    #[test]
+    fn contrast_picks_readable_ink() {
+        assert_eq!(contrast(Color32::WHITE), Color32::BLACK);
+        assert_eq!(contrast(Color32::from_rgb(250, 210, 30)), Color32::BLACK); // yellow
+        assert_eq!(contrast(Color32::from_rgb(230, 40, 40)), Color32::WHITE); // red
+        assert_eq!(contrast(Color32::BLACK), Color32::WHITE);
     }
 }

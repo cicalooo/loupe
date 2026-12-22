@@ -44,7 +44,59 @@ impl Action {
     }
 }
 
-const RED: Color32 = Color32::from_rgb(230, 40, 40);
+const PALETTE: [(Color32, &str); 8] = [
+    (Color32::from_rgb(230, 40, 40), "Red"),
+    (Color32::from_rgb(245, 130, 20), "Orange"),
+    (Color32::from_rgb(250, 210, 30), "Yellow"),
+    (Color32::from_rgb(40, 180, 80), "Green"),
+    (Color32::from_rgb(40, 120, 240), "Blue"),
+    (Color32::from_rgb(150, 70, 220), "Purple"),
+    (Color32::WHITE, "White"),
+    (Color32::from_rgb(20, 20, 20), "Black"),
+];
+
+/// How a mark looks; each mark keeps the style it was drawn with.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Style {
+    color: Color32,
+    size: u8,   // 0..3 = S, M, L
+    mono: bool, // text: monospace instead of sans
+    label: bool, // text: on a filled box of `color` instead of a halo
+}
+
+impl Default for Style {
+    fn default() -> Self {
+        Style { color: PALETTE[0].0, size: 1, mono: false, label: false }
+    }
+}
+
+impl Style {
+    /// Multiplier for stroke widths and badge sizes.
+    fn k(self) -> f32 {
+        [0.6, 1., 1.6][self.size as usize]
+    }
+
+    fn font(self) -> FontId {
+        let px = [15., 20., 30.][self.size as usize];
+        if self.mono { FontId::monospace(px) } else { FontId::proportional(px) }
+    }
+
+    /// Keys 1-8 pick a colour, [ and ] change the size.
+    fn apply_keys(&mut self, pressed: impl Fn(Key) -> bool) {
+        let digits = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8];
+        for (k, (c, _)) in digits.into_iter().zip(PALETTE) {
+            if pressed(k) {
+                self.color = c;
+            }
+        }
+        if pressed(Key::OpenBracket) {
+            self.size = self.size.saturating_sub(1);
+        }
+        if pressed(Key::CloseBracket) {
+            self.size = (self.size + 1).min(2);
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tool {
@@ -56,11 +108,11 @@ enum Tool {
 }
 
 enum Mark {
-    Arrow(Pos2, Pos2),
-    Box(Rect),
-    Number(Pos2, usize),
+    Arrow(Pos2, Pos2, Style),
+    Box(Rect, Style),
+    Number(Pos2, usize, Style),
     Pixelate(Crop, Rect, TextureHandle), // pixel rect, the same rect in points, mosaic preview
-    Text(Pos2, String),
+    Text(Pos2, String, Style),
 }
 
 pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool) -> Result<Option<Selection>, Box<dyn std::error::Error>> {
@@ -72,6 +124,7 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool) -> Result<Op
     let (mut finishing, mut result, mut placed, mut action) = (false, None::<Crop>, Rect::NOTHING, Action::Save);
     let mut typing: Option<(Pos2, String)> = None; // text mark being typed; owns the keyboard
     let mut grab: Option<([bool; 4], Rect, Pos2)> = None; // selection edges being dragged, start rect, start pos
+    let (mut style, mut styling) = (Style::default(), false); // styling: the style panel is open
 
     let pixels = gfx.run(
         layer::Size::Px(size),
@@ -94,6 +147,9 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool) -> Result<Op
                 marks.iter().filter(|m| !matches!(m, Mark::Pixelate(..))).for_each(|m| draw(&p, m));
                 let (x, y, w, h) = result.unwrap();
                 return if marks.iter().any(|m| !matches!(m, Mark::Pixelate(..))) { Step::Capture([x, y, w, h]) } else { Step::Done };
+            }
+            if key(Key::Escape) && std::mem::take(&mut styling) {
+                return Step::Continue; // Esc closes the style panel first
             }
             if key(Key::Escape) && typing.take().is_none() {
                 result = None;
@@ -133,9 +189,9 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool) -> Result<Op
             };
 
             // Annotating.
-            let commit = |typing: &mut Option<(Pos2, String)>, marks: &mut Vec<Mark>| {
+            let commit = |typing: &mut Option<(Pos2, String)>, marks: &mut Vec<Mark>, style: Style| {
                 if let Some((q, t)) = typing.take().filter(|(_, t)| !t.trim().is_empty()) {
-                    marks.push(Mark::Text(q, t));
+                    marks.push(Mark::Text(q, t, style));
                 }
             };
             let (mut undo, mut done, mut redact, mut cancel) = (false, None::<Action>, false, false);
@@ -148,7 +204,7 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool) -> Result<Op
                     }
                 }
                 if key(Key::Enter) {
-                    commit(&mut typing, &mut marks);
+                    commit(&mut typing, &mut marks, style);
                 }
             } else {
                 for (k, t) in [(Key::A, Tool::Arrow), (Key::B, Tool::Box), (Key::N, Tool::Number), (Key::P, Tool::Pixelate), (Key::T, Tool::Text)] {
@@ -156,12 +212,15 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool) -> Result<Op
                         tool = t;
                     }
                 }
+                if !ctrl {
+                    style.apply_keys(key);
+                }
                 undo = ctrl && key(Key::Z);
                 redact = !ctrl && key(Key::R);
                 done = (key(Key::Enter) || (ctrl && key(Key::C))).then_some(Action::Save);
             }
             if pressed {
-                commit(&mut typing, &mut marks); // clicking anywhere ends the text being typed
+                commit(&mut typing, &mut marks, style); // clicking anywhere ends the text being typed
             }
 
             // Resize by edges/corners, Shift+drag to move. Marks stay put: they belong to the screen content.
@@ -188,7 +247,7 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool) -> Result<Op
                 let q = now.unwrap();
                 if tool == Tool::Number {
                     let n = marks.iter().filter(|m| matches!(m, Mark::Number(..))).count() + 1;
-                    marks.push(Mark::Number(q, n));
+                    marks.push(Mark::Number(q, n, style));
                 } else if tool == Tool::Text {
                     typing = Some((q, String::new()));
                 } else {
@@ -200,8 +259,8 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool) -> Result<Op
                 if let Some((a, b)) = live {
                     let r = Rect::from_two_pos(a, b);
                     match tool {
-                        Tool::Arrow if (b - a).length() > 4. => marks.push(Mark::Arrow(a, b)),
-                        Tool::Box if r.width() > 2. && r.height() > 2. => marks.push(Mark::Box(r)),
+                        Tool::Arrow if (b - a).length() > 4. => marks.push(Mark::Arrow(a, b, style)),
+                        Tool::Box if r.width() > 2. && r.height() > 2. => marks.push(Mark::Box(r, style)),
                         Tool::Pixelate => {
                             if let Some(c) = to_px(r) {
                                 marks.push(mosaic_mark(ui.ctx(), img, c, to_pt(c)));
@@ -225,13 +284,13 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool) -> Result<Op
             marks.iter().filter(|m| !matches!(m, Mark::Pixelate(..))).for_each(|m| draw(&p, m));
             if let Some((a, b)) = live {
                 match tool {
-                    Tool::Arrow => draw(&p, &Mark::Arrow(a, b)),
-                    Tool::Box => draw(&p, &Mark::Box(Rect::from_two_pos(a, b))),
+                    Tool::Arrow => draw(&p, &Mark::Arrow(a, b, style)),
+                    Tool::Box => draw(&p, &Mark::Box(Rect::from_two_pos(a, b), style)),
                     _ => _ = p.rect_stroke(Rect::from_two_pos(a, b), 0., Stroke::new(1., Color32::WHITE), StrokeKind::Inside),
                 }
             }
             if let Some((q, t)) = &typing {
-                draw(&p, &Mark::Text(*q, format!("{t}|")));
+                draw(&p, &Mark::Text(*q, format!("{t}|"), style));
             }
             p.rect_stroke(s, 0., border, StrokeKind::Outside);
 
@@ -257,6 +316,10 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool) -> Result<Op
                                 }
                             }
                             ui.separator();
+                            if icons::swatch(ui, style.color, styling, "Colour, size and text style (1-8, [ ])").clicked() {
+                                styling = !styling;
+                            }
+                            ui.separator();
                             redact |= icons::button(ui, Icon::Redact, false, true, "Auto-redact emails, IPs, keys and tokens (R)").clicked();
                             undo |= icons::button(ui, Icon::Undo, false, !marks.is_empty(), "Undo (Ctrl+Z)").clicked();
                             ui.separator();
@@ -279,6 +342,12 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool) -> Result<Op
                 })
                 .response
                 .rect;
+            if styling {
+                // Under the toolbar, or over it when the toolbar sits low on the screen.
+                let below = toolbar.left_bottom() + vec2(0., 4.);
+                let at = if below.y + 110. < screen.bottom() { below } else { toolbar.left_top() - vec2(0., 114.) };
+                toolbar = toolbar.union(style_panel(ui.ctx(), at.max(screen.min), &mut style));
+            }
 
             if redact {
                 // Blocks the UI for the OCR pass (a few hundred ms); fine for a one-shot action.
@@ -296,7 +365,7 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool) -> Result<Op
                 return Step::Done;
             }
             if let Some(a) = done {
-                commit(&mut typing, &mut marks);
+                commit(&mut typing, &mut marks, style);
                 result = to_px(s);
                 placed = s;
                 action = a;
@@ -321,31 +390,78 @@ fn mosaic_mark(ctx: &egui::Context, img: &RgbaImage, c: Crop, at: Rect) -> Mark 
     Mark::Pixelate(c, at, ctx.load_texture("mosaic", im, egui::TextureOptions::NEAREST))
 }
 
+/// The style popover: colour swatches, S/M/L, and text font/background. Returns its rect.
+fn style_panel(ctx: &egui::Context, at: Pos2, style: &mut Style) -> Rect {
+    egui::Area::new(egui::Id::unique("loupe-style"))
+        .fixed_pos(at)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).inner_margin(4.).show(ui, |ui| {
+                ui.spacing_mut().item_spacing = vec2(2., 2.);
+                ui.horizontal(|ui| {
+                    for (i, (c, name)) in PALETTE.into_iter().enumerate() {
+                        if icons::swatch(ui, c, style.color == c, &format!("{name} ({})", i + 1)).clicked() {
+                            style.color = c;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    for (i, name) in ["Small ([)", "Medium", "Large (])"].into_iter().enumerate() {
+                        if icons::button(ui, Icon::Width(i as u8), style.size == i as u8, true, name).clicked() {
+                            style.size = i as u8;
+                        }
+                    }
+                    ui.separator();
+                    if icons::button(ui, Icon::Sans, !style.mono, true, "Text: sans").clicked() {
+                        style.mono = false;
+                    }
+                    if icons::button(ui, Icon::Mono, style.mono, true, "Text: monospace").clicked() {
+                        style.mono = true;
+                    }
+                    if icons::button(ui, Icon::Label, style.label, true, "Text: filled label (off: outline)").clicked() {
+                        style.label = !style.label;
+                    }
+                });
+            })
+        })
+        .response
+        .rect
+}
+
 fn draw(p: &egui::Painter, m: &Mark) {
     match *m {
-        Mark::Arrow(a, b) => {
+        Mark::Arrow(a, b, st) => {
             let v = b - a;
             let len = v.length();
             if len < 1. {
                 return;
             }
-            let (d, head) = (v / len, 16f32.min(len));
+            let (d, head) = (v / len, (16. * st.k()).min(len));
             let n = Vec2::new(-d.y, d.x) * head * 0.45;
             let base = b - d * head;
-            p.line_segment([a, base + d], Stroke::new(4., RED));
-            p.add(Shape::convex_polygon(vec![b, base + n, base - n], RED, Stroke::NONE));
+            p.line_segment([a, base + d], Stroke::new(4. * st.k(), st.color));
+            p.add(Shape::convex_polygon(vec![b, base + n, base - n], st.color, Stroke::NONE));
         }
-        Mark::Box(r) => _ = p.rect_stroke(r, 0., Stroke::new(3., RED), StrokeKind::Inside),
-        Mark::Number(c, n) => {
-            p.circle(c, 13., RED, Stroke::new(1.5, Color32::WHITE));
-            p.text(c, Align2::CENTER_CENTER, n.to_string(), FontId::proportional(15.), Color32::WHITE);
+        Mark::Box(r, st) => _ = p.rect_stroke(r, 0., Stroke::new(3. * st.k(), st.color), StrokeKind::Inside),
+        Mark::Number(c, n, st) => {
+            let ink = icons::contrast(st.color);
+            p.circle(c, 13. * st.k(), st.color, Stroke::new(1.5, ink));
+            p.text(c, Align2::CENTER_CENTER, n.to_string(), FontId::proportional(15. * st.k()), ink);
         }
-        Mark::Text(q, ref t) => {
-            // White halo keeps red text readable on any background.
-            for d in [vec2(-1., 0.), vec2(1., 0.), vec2(0., -1.), vec2(0., 1.)] {
-                p.text(q + d, Align2::LEFT_TOP, t, FontId::proportional(20.), Color32::WHITE);
+        Mark::Text(q, ref t, st) => {
+            let ink = icons::contrast(st.color);
+            if st.label {
+                let galley = p.layout_no_wrap(t.clone(), st.font(), ink);
+                let pad = vec2(6., 3.) * st.k();
+                p.rect_filled(Rect::from_min_size(q - pad, galley.size() + pad * 2.), 4. * st.k(), st.color);
+                p.galley(q, galley, ink);
+            } else {
+                // A contrasting halo keeps the text readable on any background.
+                for d in [vec2(-1., 0.), vec2(1., 0.), vec2(0., -1.), vec2(0., 1.)] {
+                    p.text(q + d, Align2::LEFT_TOP, t, st.font(), ink);
+                }
+                p.text(q, Align2::LEFT_TOP, t, st.font(), st.color);
             }
-            p.text(q, Align2::LEFT_TOP, t, FontId::proportional(20.), RED);
         }
         Mark::Pixelate(..) => {}
     }
@@ -409,6 +525,25 @@ pub fn to_pixels(a: Pos2, b: Pos2, scale: f32, [w, h]: [u32; 2]) -> Option<Crop>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn style_keys_pick_colour_and_size() {
+        // The layer maps keysyms to egui keys by name; these are the names the style keys arrive as.
+        assert_eq!(Key::from_name("3"), Some(Key::Num3));
+        assert_eq!(Key::from_name("["), Some(Key::OpenBracket));
+        assert_eq!(Key::from_name("]"), Some(Key::CloseBracket));
+        let mut st = Style::default();
+        st.apply_keys(|k| k == Key::Num3);
+        assert_eq!(st.color, PALETTE[2].0);
+        st.apply_keys(|k| k == Key::CloseBracket);
+        st.apply_keys(|k| k == Key::CloseBracket);
+        assert_eq!(st.size, 2); // capped at L
+        for _ in 0..4 {
+            st.apply_keys(|k| k == Key::OpenBracket);
+        }
+        assert_eq!(st.size, 0); // floored at S
+        assert!(Style { size: 2, ..st }.font().size > Style { size: 0, ..st }.font().size);
+    }
 
     #[test]
     fn grips_and_edge_moves() {
