@@ -13,7 +13,7 @@ clipboard takes about 60 ms, against about 580 ms for Spectacle. `make bench` me
 
 - **Region capture.** The screen freezes and dims at once, with no compositor animation. Drag a region, then copy and save it with Enter or Ctrl+C.
 - **Magnifier and colour picker.** A zoomed pixel grid follows the cursor while you select, so edges land exactly. Press C to copy the colour under the cursor as `#rrggbb`.
-- **Markup:** arrows, boxes, numbered steps, pixelation and text. Each mark has its own colour, size and text style.
+- **Markup:** arrows, lines, boxes, ellipses, pen, highlighter, numbered steps, pixelation and text. Marks can be moved, restyled and deleted, with full undo and redo. Each mark has its own colour, size and text style.
 - **Auto-redact.** One click pixelates email addresses, IP addresses, API keys and tokens that OCR finds in the selection.
 - **Copy text (OCR).** Runs Tesseract on the region and puts the text on the clipboard. It handles light-on-dark terminal text.
 - **QR codes and barcodes.** Decodes every code in the region and puts the text on the clipboard.
@@ -114,10 +114,11 @@ right or bottom edge.
 
 | Icon | Action | Key |
 |---|---|---|
-| Arrow, box, numbered step, pixelate, text | Markup tools | A, B, N, P, T |
+| Arrow, line, box, ellipse, pen, highlighter, numbered step, pixelate, text | Markup tools | A, L, B, E, D, H, N, P, T |
+| Move | Pick a mark to drag it, restyle it from the style panel, or delete it | V, then Delete |
 | Colour dot | Style panel: 8 colours, small/medium/large, text font (sans/mono), bold, italic and background (outline/filled label) | 1–8, `[` `]`, scroll wheel for size |
 | Redact | Auto-redact sensitive text | R |
-| Undo | Remove the last mark | Ctrl+Z |
+| Undo, redo | Step back or forward through every change | Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y |
 | OCR | Copy the selection's text | |
 | QR | Copy the text of QR codes and barcodes in the selection | |
 | Pin | Pin the selection | |

@@ -5,12 +5,18 @@ use egui::{pos2, vec2, Align2, Color32, FontId, Painter, Pos2, Rect, Response, S
 #[derive(Clone, Copy)]
 pub enum Icon {
     Arrow,
+    Line,
     Box,
+    Ellipse,
+    Pen,
+    Highlight,
+    Move,
     Number,
     Pixelate,
     Text,
     Redact,
     Undo,
+    Redo,
     Ocr,
     Qr,
     Pin,
@@ -85,16 +91,40 @@ pub fn paint(p: &Painter, icon: Icon, b: Rect, c: Color32) {
             p.rect_filled(Rect::from_min_max(at(2., 6.), at(14., 10.)), 1., c);
             line(&[(2., 12.5), (10., 12.5)]);
         }
-        Icon::Undo => {
+        Icon::Undo | Icon::Redo => {
             // Arc over the top from the left, curling down on the right; arrowhead on the left end.
+            // Redo is the mirror image.
+            let flip = |q: Pos2| if matches!(icon, Icon::Redo) { pos2(2. * b.center().x - q.x, q.y) } else { q };
             let (centre, r) = (at(8.5, 9.), 5.5);
             let arc: Vec<Pos2> = (0..=12)
                 .map(|k| 180f32.to_radians() - k as f32 * 225f32.to_radians() / 12.)
-                .map(|t| centre + vec2(t.cos(), -t.sin()) * r)
+                .map(|t| flip(centre + vec2(t.cos(), -t.sin()) * r))
                 .collect();
             let start = arc[0];
             p.add(Shape::line(arc, s));
             p.add(Shape::line(vec![start + vec2(-2.5, -2.5), start, start + vec2(2.5, -2.5)], s));
+        }
+        Icon::Line => line(&[(2.5, 13.5), (13.5, 2.5)]),
+        Icon::Ellipse => _ = p.add(Shape::ellipse_stroke(b.center(), vec2(6.5, 4.5), s)),
+        Icon::Pen => {
+            let wave: Vec<(f32, f32)> = (0..=12).map(|k| (2. + k as f32, 8. - 4. * (k as f32 * 0.55).sin())).collect();
+            line(&wave);
+        }
+        Icon::Highlight => {
+            p.line_segment([at(2., 9.5), at(14., 9.5)], Stroke::new(6., c.gamma_multiply(0.4)));
+            line(&[(3., 9.5), (11., 9.5)]);
+        }
+        Icon::Move => {
+            line(&[(8., 1.5), (8., 14.5)]);
+            line(&[(1.5, 8.), (14.5, 8.)]);
+            for (tip, d) in [((8., 1.5), (1., 1.)), ((8., 14.5), (1., -1.)), ((1.5, 8.), (1., 1.)), ((14.5, 8.), (-1., 1.))] {
+                let (x, y) = tip;
+                if x == 8. {
+                    line(&[(x - 2., y + 2. * d.1), (x, y), (x + 2., y + 2. * d.1)]);
+                } else {
+                    line(&[(x + 2. * d.0, y - 2.), (x, y), (x + 2. * d.0, y + 2.)]);
+                }
+            }
         }
         Icon::Ocr => {
             // Scan-frame corners around two text lines.
@@ -156,8 +186,8 @@ mod tests {
     #[test]
     fn icons_stay_inside_their_box() {
         let all = [
-            Icon::Arrow, Icon::Box, Icon::Number, Icon::Pixelate, Icon::Text, Icon::Redact,
-            Icon::Undo, Icon::Ocr, Icon::Qr, Icon::Pin, Icon::Record, Icon::Save, Icon::Cancel,
+            Icon::Arrow, Icon::Line, Icon::Box, Icon::Ellipse, Icon::Pen, Icon::Highlight, Icon::Move,
+            Icon::Number, Icon::Pixelate, Icon::Text, Icon::Redact, Icon::Undo, Icon::Redo, Icon::Ocr, Icon::Qr, Icon::Pin, Icon::Record, Icon::Save, Icon::Cancel,
             Icon::Width(0), Icon::Width(1), Icon::Width(2), Icon::Sans, Icon::Mono, Icon::Label, Icon::Bold, Icon::Italic,
         ];
         let ctx = egui::Context::default();

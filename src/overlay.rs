@@ -174,18 +174,128 @@ fn wheel_steps(events: &[egui::Event], acc: &mut f32) -> i32 {
 #[derive(Clone, Copy, PartialEq)]
 enum Tool {
     Arrow,
+    Line,
     Box,
+    Ellipse,
+    Pen,
+    Highlight,
     Number,
     Pixelate,
     Text,
+    Move, // pick a mark: drag to move, Delete to remove, style changes apply to it
 }
 
+#[derive(Clone)]
 enum Mark {
     Arrow(Pos2, Pos2, Style),
+    Line(Pos2, Pos2, Style),
     Box(Rect, Style),
+    Ellipse(Rect, Style),
+    Pen(Vec<Pos2>, Style),
+    Highlight(Vec<Pos2>, Style),
     Number(Pos2, usize, Style),
     Pixelate(Crop, Rect, TextureHandle), // pixel rect, the same rect in points, mosaic preview
     Text(Pos2, String, Style),
+}
+
+impl Mark {
+    fn style(&self) -> Option<Style> {
+        match self {
+            Mark::Arrow(.., st) | Mark::Line(.., st) | Mark::Box(_, st) | Mark::Ellipse(_, st) => Some(*st),
+            Mark::Pen(_, st) | Mark::Highlight(_, st) | Mark::Number(.., st) | Mark::Text(.., st) => Some(*st),
+            Mark::Pixelate(..) => None,
+        }
+    }
+
+    fn set_style(&mut self, s: Style) {
+        match self {
+            Mark::Arrow(.., st) | Mark::Line(.., st) | Mark::Box(_, st) | Mark::Ellipse(_, st) => *st = s,
+            Mark::Pen(_, st) | Mark::Highlight(_, st) | Mark::Number(.., st) | Mark::Text(.., st) => *st = s,
+            Mark::Pixelate(..) => {}
+        }
+    }
+
+    fn translate(&mut self, d: Vec2) {
+        match self {
+            Mark::Arrow(a, b, _) | Mark::Line(a, b, _) => (*a, *b) = (*a + d, *b + d),
+            Mark::Box(r, _) | Mark::Ellipse(r, _) | Mark::Pixelate(_, r, _) => *r = r.translate(d),
+            Mark::Pen(pts, _) | Mark::Highlight(pts, _) => pts.iter_mut().for_each(|q| *q += d),
+            Mark::Number(q, ..) | Mark::Text(q, ..) => *q += d,
+        }
+    }
+
+    /// Where the mark's ink is, for the Move tool's outline.
+    fn bounds(&self, p: &egui::Painter) -> Rect {
+        match self {
+            Mark::Arrow(a, b, st) | Mark::Line(a, b, st) => Rect::from_two_pos(*a, *b).expand(8. * st.k()),
+            Mark::Box(r, _) | Mark::Ellipse(r, _) | Mark::Pixelate(_, r, _) => *r,
+            Mark::Pen(pts, st) | Mark::Highlight(pts, st) => Rect::from_points(pts).expand(stroke_width(self, *st) / 2.),
+            Mark::Number(c, _, st) => Rect::from_center_size(*c, Vec2::splat(26. * st.k())),
+            Mark::Text(q, t, st) => {
+                let pad = if st.label { vec2(6., 3.) * st.k() } else { vec2(1., 1.) };
+                Rect::from_min_size(*q, st.galley(p, t, Color32::WHITE).size()).expand2(pad)
+            }
+        }
+    }
+
+    /// Whether `q` is on the mark (near its lines; anywhere on filled ones).
+    fn hit(&self, p: &egui::Painter, q: Pos2) -> bool {
+        const TOL: f32 = 6.;
+        let near = |pts: &[Pos2], w: f32| match pts {
+            [one] => (q - *one).length() <= TOL + w / 2.,
+            _ => pts.windows(2).any(|s| seg_dist(q, s[0], s[1]) <= TOL + w / 2.),
+        };
+        match self {
+            Mark::Arrow(a, b, st) | Mark::Line(a, b, st) => near(&[*a, *b], 4. * st.k()),
+            Mark::Box(r, st) => r.expand(TOL).contains(q) && !r.shrink(TOL + 3. * st.k()).contains(q),
+            Mark::Ellipse(r, st) => {
+                let rad = (r.size() / 2.).max(Vec2::splat(1.));
+                let d = ((q - r.center()) / rad).length(); // 1 on the ellipse
+                (d - 1.).abs() * rad.min_elem() <= TOL + 1.5 * st.k()
+            }
+            Mark::Pen(pts, st) | Mark::Highlight(pts, st) => near(pts, stroke_width(self, *st)),
+            _ => self.bounds(p).expand(TOL).contains(q),
+        }
+    }
+}
+
+fn stroke_width(m: &Mark, st: Style) -> f32 {
+    if matches!(m, Mark::Highlight(..)) { 16. * st.k() } else { 3. * st.k() }
+}
+
+/// Distance from `q` to the segment `a`-`b`.
+fn seg_dist(q: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let ab = b - a;
+    let t = if ab.length_sq() > 0. { ((q - a).dot(ab) / ab.length_sq()).clamp(0., 1.) } else { 0. };
+    (q - (a + ab * t)).length()
+}
+
+/// The marks, with undo/redo: every change goes through `edit`, which snapshots the list first.
+#[derive(Default)]
+struct Marks {
+    list: Vec<Mark>,
+    undo: Vec<Vec<Mark>>,
+    redo: Vec<Vec<Mark>>,
+}
+
+impl Marks {
+    fn edit(&mut self) -> &mut Vec<Mark> {
+        self.undo.push(self.list.clone());
+        self.redo.clear();
+        &mut self.list
+    }
+
+    fn undo(&mut self) {
+        if let Some(prev) = self.undo.pop() {
+            self.redo.push(std::mem::replace(&mut self.list, prev));
+        }
+    }
+
+    fn redo(&mut self) {
+        if let Some(next) = self.redo.pop() {
+            self.undo.push(std::mem::replace(&mut self.list, next));
+        }
+    }
 }
 
 pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool, pick: bool) -> Result<Option<Selection>, Box<dyn std::error::Error>> {
@@ -193,7 +303,9 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool, pick: bool) 
     let image = egui::ColorImage::from_rgba_unmultiplied([size[0] as usize, size[1] as usize], img.as_raw());
     let mut start: Option<Pos2> = None; // egui clears press_origin on the release frame, so keep our own
     let mut sel: Option<Rect> = None; // annotate: the confirmed selection, in points
-    let (mut tool, mut marks, mut drag, mut toolbar) = (Tool::Arrow, Vec::<Mark>::new(), None::<Pos2>, Rect::NOTHING);
+    let (mut tool, mut marks, mut drag, mut toolbar) = (Tool::Arrow, Marks::default(), None::<Pos2>, Rect::NOTHING);
+    let mut stroke: Vec<Pos2> = Vec::new(); // pen/highlighter points being drawn
+    let (mut picked, mut moving) = (None::<usize>, None::<(usize, Pos2, bool)>); // Move tool: mark, last pos, moved yet
     let (mut finishing, mut result, mut placed, mut action) = (false, None::<Crop>, Rect::NOTHING, Action::Save);
     let mut typing: Option<(Pos2, String)> = None; // text mark being typed; owns the keyboard
     let mut grab: Option<([bool; 4], Rect, Pos2)> = None; // selection edges being dragged, start rect, start pos
@@ -219,12 +331,12 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool, pick: bool) 
 
             if finishing {
                 // Readback frame: only vector marks on transparent; pixelation is applied on the CPU.
-                marks.iter().filter(|m| !matches!(m, Mark::Pixelate(..))).for_each(|m| draw(&p, m));
+                marks.list.iter().filter(|m| !matches!(m, Mark::Pixelate(..))).for_each(|m| draw(&p, m));
                 let (x, y, w, h) = result.unwrap();
-                return if marks.iter().any(|m| !matches!(m, Mark::Pixelate(..))) { Step::Capture([x, y, w, h]) } else { Step::Done };
+                return if marks.list.iter().any(|m| !matches!(m, Mark::Pixelate(..))) { Step::Capture([x, y, w, h]) } else { Step::Done };
             }
-            if key(Key::Escape) && std::mem::take(&mut styling) {
-                return Step::Continue; // Esc closes the style panel first
+            if key(Key::Escape) && (std::mem::take(&mut styling) || picked.take().is_some()) {
+                return Step::Continue; // Esc closes the style panel, then drops the picked mark, before cancelling
             }
             if key(Key::Escape) && typing.take().is_none() {
                 result = None;
@@ -272,12 +384,12 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool, pick: bool) 
             };
 
             // Annotating.
-            let commit = |typing: &mut Option<(Pos2, String)>, marks: &mut Vec<Mark>, style: Style| {
+            let commit = |typing: &mut Option<(Pos2, String)>, marks: &mut Marks, style: Style| {
                 if let Some((q, t)) = typing.take().filter(|(_, t)| !t.trim().is_empty()) {
-                    marks.push(Mark::Text(q, t, style));
+                    marks.edit().push(Mark::Text(q, t, style));
                 }
             };
-            let (mut undo, mut done, mut redact, mut cancel) = (false, None::<Action>, false, false);
+            let (mut undo, mut redo, mut done, mut redact, mut cancel) = (false, false, None::<Action>, false, false);
             if let Some((_, text)) = &mut typing {
                 for e in ui.input(|i| i.events.clone()) {
                     match e {
@@ -290,17 +402,22 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool, pick: bool) 
                     commit(&mut typing, &mut marks, style);
                 }
             } else {
-                for (k, t) in [(Key::A, Tool::Arrow), (Key::B, Tool::Box), (Key::N, Tool::Number), (Key::P, Tool::Pixelate), (Key::T, Tool::Text)] {
+                for (k, t) in TOOLS.map(|(t, _, _, k)| (k, t)) {
                     if key(k) && !ctrl {
                         tool = t;
                     }
+                }
+                if let Some(i) = picked.filter(|_| key(Key::Delete) || key(Key::Backspace)) {
+                    marks.edit().remove(i);
+                    picked = None;
                 }
                 if !ctrl {
                     style.apply_keys(key);
                 }
                 let steps = ui.input(|i| wheel_steps(&i.events, &mut wheel));
                 style.size = (style.size as i32 + steps).clamp(0, 2) as u8;
-                undo = ctrl && key(Key::Z);
+                undo = ctrl && !shift && key(Key::Z);
+                redo = ctrl && ((shift && key(Key::Z)) || key(Key::Y));
                 redact = !ctrl && key(Key::R);
                 done = (key(Key::Enter) || (ctrl && key(Key::C))).then_some(Action::Save);
             }
@@ -335,37 +452,83 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool, pick: bool) 
             }
 
             let inside = |q: Pos2| s.contains(q) && !toolbar.contains(q);
+            if tool != Tool::Move {
+                picked = None;
+            }
+            let over = |q: Pos2| marks.list.iter().rposition(|m| m.hit(&p, q)); // topmost first
+            if tool == Tool::Move && grab.is_none() && now.and_then(over).is_some() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
+            }
             if pressed && grab.is_none() && now.is_some_and(inside) {
                 let q = now.unwrap();
-                if tool == Tool::Number {
-                    let n = marks.iter().filter(|m| matches!(m, Mark::Number(..))).count() + 1;
-                    marks.push(Mark::Number(q, n, style));
-                } else if tool == Tool::Text {
-                    typing = Some((q, String::new()));
-                } else {
-                    drag = Some(q);
+                match tool {
+                    Tool::Number => {
+                        let n = marks.list.iter().filter(|m| matches!(m, Mark::Number(..))).count() + 1;
+                        marks.edit().push(Mark::Number(q, n, style));
+                    }
+                    Tool::Text => typing = Some((q, String::new())),
+                    Tool::Move => {
+                        picked = over(q);
+                        moving = picked.map(|i| (i, q, false));
+                        if let Some(st) = picked.and_then(|i| marks.list[i].style()) {
+                            style = st; // the panel shows the mark's style; changing it restyles the mark
+                        }
+                    }
+                    _ => {
+                        drag = Some(q);
+                        stroke = vec![q];
+                    }
+                }
+            }
+            if let (Some((i, last, moved)), Some(q)) = (moving, now) {
+                let d = s.clamp(q) - last;
+                if d != Vec2::ZERO {
+                    if !moved {
+                        marks.edit(); // one undo step per drag
+                    }
+                    marks.list[i].translate(d);
+                    moving = Some((i, last + d, true));
                 }
             }
             let live = drag.zip(now).map(|(a, b)| (a, s.clamp(b)));
+            if let (Some((_, b)), Tool::Pen | Tool::Highlight) = (live, tool)
+                && stroke.last().is_none_or(|l| (b - *l).length() >= 1.5)
+            {
+                stroke.push(b);
+            }
             if released {
                 if let Some((a, b)) = live {
                     let r = Rect::from_two_pos(a, b);
+                    let path = std::mem::take(&mut stroke);
                     match tool {
-                        Tool::Arrow if (b - a).length() > 4. => marks.push(Mark::Arrow(a, b, style)),
-                        Tool::Box if r.width() > 2. && r.height() > 2. => marks.push(Mark::Box(r, style)),
+                        Tool::Arrow if (b - a).length() > 4. => marks.edit().push(Mark::Arrow(a, b, style)),
+                        Tool::Line if (b - a).length() > 4. => marks.edit().push(Mark::Line(a, b, style)),
+                        Tool::Box if r.width() > 2. && r.height() > 2. => marks.edit().push(Mark::Box(r, style)),
+                        Tool::Ellipse if r.width() > 2. && r.height() > 2. => marks.edit().push(Mark::Ellipse(r, style)),
+                        Tool::Pen => marks.edit().push(Mark::Pen(path, style)),
+                        Tool::Highlight => marks.edit().push(Mark::Highlight(path, style)),
                         Tool::Pixelate => {
                             if let Some(c) = to_px(r) {
-                                marks.push(mosaic_mark(ui.ctx(), img, c, to_pt(c)));
+                                marks.edit().push(mosaic_mark(ui.ctx(), img, c, to_pt(c)));
                             }
                         }
                         _ => {}
                     }
                 }
+                if let Some((i, _, true)) = moving
+                    && let Mark::Pixelate(_, r, _) = marks.list[i]
+                {
+                    // A moved mosaic pixelates what is under it now.
+                    if let Some(c) = to_px(r) {
+                        marks.list[i] = mosaic_mark(ui.ctx(), img, c, to_pt(c));
+                    }
+                }
                 drag = None;
+                moving = None;
             }
 
             // Mosaics sit on the image, everything else on top of the dim.
-            for m in &marks {
+            for m in &marks.list {
                 if let Mark::Pixelate(_, r, t) = m {
                     p.image(t.id(), *r, Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)), Color32::WHITE);
                 }
@@ -373,13 +536,22 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool, pick: bool) 
             for b in outside(screen, s) {
                 p.rect_filled(b, 0., dim);
             }
-            marks.iter().filter(|m| !matches!(m, Mark::Pixelate(..))).for_each(|m| draw(&p, m));
+            marks.list.iter().filter(|m| !matches!(m, Mark::Pixelate(..))).for_each(|m| draw(&p, m));
             if let Some((a, b)) = live {
                 match tool {
                     Tool::Arrow => draw(&p, &Mark::Arrow(a, b, style)),
+                    Tool::Line => draw(&p, &Mark::Line(a, b, style)),
                     Tool::Box => draw(&p, &Mark::Box(Rect::from_two_pos(a, b), style)),
+                    Tool::Ellipse => draw(&p, &Mark::Ellipse(Rect::from_two_pos(a, b), style)),
+                    Tool::Pen => draw(&p, &Mark::Pen(stroke.clone(), style)),
+                    Tool::Highlight => draw(&p, &Mark::Highlight(stroke.clone(), style)),
                     _ => _ = p.rect_stroke(Rect::from_two_pos(a, b), 0., Stroke::new(1., Color32::WHITE), StrokeKind::Inside),
                 }
+            }
+            if let Some(m) = picked.and_then(|i| marks.list.get(i)) {
+                let r = m.bounds(&p).expand(4.);
+                p.rect_stroke(r, 2., Stroke::new(1., Color32::BLACK), StrokeKind::Outside);
+                p.rect_stroke(r, 2., Stroke::new(1., Color32::WHITE), StrokeKind::Inside);
             }
             if let Some((q, t)) = &typing {
                 draw(&p, &Mark::Text(*q, format!("{t}|"), style));
@@ -388,6 +560,7 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool, pick: bool) 
 
             let below = s.left_bottom() + vec2(0., 8.);
             let at = if below.y + 40. < screen.bottom() { below } else { s.left_top() - vec2(0., 44.) };
+            let at = pos2(at.x.min(screen.right() - toolbar.width()), at.y); // last frame's width keeps it on screen
             toolbar = egui::Area::new(egui::Id::unique("loupe-tools"))
                 .fixed_pos(at.max(screen.min))
                 .order(egui::Order::Foreground)
@@ -395,14 +568,7 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool, pick: bool) 
                     egui::Frame::popup(ui.style()).inner_margin(4.).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.;
-                            let tools = [
-                                (Tool::Arrow, Icon::Arrow, "Arrow (A)"),
-                                (Tool::Box, Icon::Box, "Box (B)"),
-                                (Tool::Number, Icon::Number, "Numbered step (N)"),
-                                (Tool::Pixelate, Icon::Pixelate, "Pixelate (P)"),
-                                (Tool::Text, Icon::Text, "Text (T)"),
-                            ];
-                            for (t, icon, hint) in tools {
+                            for (t, icon, hint, _) in TOOLS {
                                 if icons::button(ui, icon, tool == t, true, hint).clicked() {
                                     tool = t;
                                 }
@@ -413,7 +579,8 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool, pick: bool) 
                             }
                             ui.separator();
                             redact |= icons::button(ui, Icon::Redact, false, true, "Auto-redact emails, IPs, keys and tokens (R)").clicked();
-                            undo |= icons::button(ui, Icon::Undo, false, !marks.is_empty(), "Undo (Ctrl+Z)").clicked();
+                            undo |= icons::button(ui, Icon::Undo, false, !marks.undo.is_empty(), "Undo (Ctrl+Z)").clicked();
+                            redo |= icons::button(ui, Icon::Redo, false, !marks.redo.is_empty(), "Redo (Ctrl+Shift+Z, Ctrl+Y)").clicked();
                             ui.separator();
                             if icons::button(ui, Icon::Ocr, false, true, "Copy text (OCR)").clicked() {
                                 done = Some(Action::Ocr);
@@ -447,13 +614,20 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool, pick: bool) 
             if redact {
                 // Blocks the UI for the OCR pass (a few hundred ms); fine for a one-shot action.
                 match to_px(s).map(|c| crate::redact::find(img, c)) {
-                    Some(Ok(found)) => marks.extend(found.into_iter().map(|c| mosaic_mark(ui.ctx(), img, c, to_pt(c)))),
+                    Some(Ok(found)) if !found.is_empty() => marks.edit().extend(found.into_iter().map(|c| mosaic_mark(ui.ctx(), img, c, to_pt(c)))),
+                    Some(Ok(_)) => {}
                     Some(Err(e)) => eprintln!("loupe: redact: {e}"),
                     None => {}
                 }
             }
-            if undo {
-                marks.pop();
+            if let Some(i) = picked
+                && marks.list.get(i).and_then(Mark::style).is_some_and(|st| st != style)
+            {
+                marks.edit()[i].set_style(style);
+            }
+            if undo || redo {
+                if undo { marks.undo() } else { marks.redo() }
+                picked = None; // its index may be gone
             }
             if cancel {
                 result = None;
@@ -476,7 +650,7 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool, pick: bool) 
     Ok(result.map(|crop| Selection {
         crop,
         at: placed,
-        pixelate: marks.iter().filter_map(|m| if let Mark::Pixelate(c, ..) = m { Some(*c) } else { None }).collect(),
+        pixelate: marks.list.iter().filter_map(|m| if let Mark::Pixelate(c, ..) = m { Some(*c) } else { None }).collect(),
         marks: pixels,
         action,
     }))
@@ -532,8 +706,29 @@ fn style_panel(ctx: &egui::Context, at: Pos2, style: &mut Style) -> Rect {
         .rect
 }
 
+/// The markup tools in toolbar order: tool, icon, hint, key.
+const TOOLS: [(Tool, Icon, &str, Key); 10] = [
+    (Tool::Arrow, Icon::Arrow, "Arrow (A)", Key::A),
+    (Tool::Line, Icon::Line, "Line (L)", Key::L),
+    (Tool::Box, Icon::Box, "Box (B)", Key::B),
+    (Tool::Ellipse, Icon::Ellipse, "Ellipse (E)", Key::E),
+    (Tool::Pen, Icon::Pen, "Pen (D)", Key::D),
+    (Tool::Highlight, Icon::Highlight, "Highlighter (H)", Key::H),
+    (Tool::Number, Icon::Number, "Numbered step (N)", Key::N),
+    (Tool::Pixelate, Icon::Pixelate, "Pixelate (P)", Key::P),
+    (Tool::Text, Icon::Text, "Text (T)", Key::T),
+    (Tool::Move, Icon::Move, "Move, restyle or delete a mark (V, Delete)", Key::V),
+];
+
 fn draw(p: &egui::Painter, m: &Mark) {
     match *m {
+        Mark::Line(a, b, st) => _ = p.line_segment([a, b], Stroke::new(4. * st.k(), st.color)),
+        Mark::Ellipse(r, st) => _ = p.add(Shape::ellipse_stroke(r.center(), r.size() / 2., Stroke::new(3. * st.k(), st.color))),
+        Mark::Pen(ref pts, st) => _ = p.add(Shape::line(pts.clone(), Stroke::new(stroke_width(m, st), st.color))),
+        Mark::Highlight(ref pts, st) => {
+            let [r, g, b, _] = st.color.to_array();
+            p.add(Shape::line(pts.clone(), Stroke::new(stroke_width(m, st), Color32::from_rgba_unmultiplied(r, g, b, 90))));
+        }
         Mark::Arrow(a, b, st) => {
             let v = b - a;
             let len = v.length();
@@ -675,6 +870,58 @@ pub fn to_pixels(a: Pos2, b: Pos2, scale: f32, [w, h]: [u32; 2]) -> Option<Crop>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undo_and_redo_walk_the_history() {
+        let st = Style::default();
+        let bx = |x: f32| Mark::Box(Rect::from_min_size(pos2(x, 0.), vec2(10., 10.)), st);
+        let xs = |m: &Marks| m.list.iter().map(|m| if let Mark::Box(r, _) = m { r.min.x } else { -1. }).collect::<Vec<_>>();
+        let mut m = Marks::default();
+        m.edit().push(bx(1.));
+        m.edit().push(bx(2.));
+        m.edit()[0].translate(vec2(10., 0.));
+        assert_eq!(xs(&m), [11., 2.]);
+        m.undo();
+        assert_eq!(xs(&m), [1., 2.]);
+        m.undo();
+        m.undo();
+        m.undo(); // nothing left: no-op
+        assert!(m.list.is_empty());
+        m.redo();
+        m.redo();
+        assert_eq!(xs(&m), [1., 2.]);
+        m.edit().remove(0); // a new edit drops the redo branch
+        m.redo();
+        assert_eq!(xs(&m), [2.]);
+    }
+
+    #[test]
+    fn marks_are_hit_near_their_ink() {
+        let st = Style::default();
+        let line = Mark::Line(pos2(0., 0.), pos2(100., 0.), st);
+        let bx = Mark::Box(Rect::from_min_size(pos2(0., 0.), vec2(100., 100.)), st);
+        let ring = Mark::Ellipse(Rect::from_min_size(pos2(0., 0.), vec2(100., 50.)), st);
+        let pen = Mark::Pen(vec![pos2(0., 0.), pos2(50., 50.)], st);
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let p = ui.painter();
+            assert!(line.hit(p, pos2(50., 5.)) && !line.hit(p, pos2(50., 20.)) && !line.hit(p, pos2(120., 0.)));
+            assert!(bx.hit(p, pos2(2., 50.)) && !bx.hit(p, pos2(50., 50.))); // the outline, not the middle
+            assert!(ring.hit(p, pos2(50., 1.)) && ring.hit(p, pos2(99., 25.)) && !ring.hit(p, pos2(50., 25.)));
+            assert!(pen.hit(p, pos2(26., 24.)) && !pen.hit(p, pos2(40., 10.)));
+            let mut moved = pen.clone();
+            moved.translate(vec2(5., 5.));
+            assert!(moved.hit(p, pos2(5., 5.)) && !moved.hit(p, pos2(0., -4.)));
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn segment_distance() {
+        assert_eq!(seg_dist(pos2(5., 3.), pos2(0., 0.), pos2(10., 0.)), 3.);
+        assert_eq!(seg_dist(pos2(-3., 4.), pos2(0., 0.), pos2(10., 0.)), 5.); // past the end
+        assert_eq!(seg_dist(pos2(3., 4.), pos2(0., 0.), pos2(0., 0.)), 5.); // a dot
+    }
 
     #[test]
     fn arrows_nudge_inside_the_screen() {
