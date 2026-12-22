@@ -16,6 +16,7 @@ clipboard takes about 50 ms, against about 500 ms for Spectacle.
 - **Markup:** arrows, boxes, numbered steps, pixelation and text. Each mark has its own colour, size and text style.
 - **Auto-redact.** One click pixelates email addresses, IP addresses, API keys and tokens that OCR finds in the selection.
 - **Copy text (OCR).** Runs Tesseract on the region and puts the text on the clipboard. It handles light-on-dark terminal text.
+- **QR codes and barcodes.** Decodes every code in the region and puts the text on the clipboard.
 - **Pin.** Floats the region above your windows as a reference. Drag it to move, Ctrl+C copies it, and Esc or right-click closes it.
 - **Record.** Records the region to MP4 or GIF, using NVENC when available. The rest of the screen stays dimmed and a small toolbar shows a clock with Stop, GIF and Cancel buttons. None of this appears in the video.
 - **Clipboard.** Images, text and recordings land on the clipboard as soon as they're done. Files are saved under your XDG Pictures and Videos folders.
@@ -28,7 +29,7 @@ clipboard takes about 50 ms, against about 500 ms for Spectacle.
 Runtime tools on Arch Linux:
 
 ```sh
-sudo pacman -S wl-clipboard tesseract tesseract-data-eng libnotify \
+sudo pacman -S wl-clipboard tesseract tesseract-data-eng zbar libnotify \
   gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugin-pipewire pipewire ffmpeg
 ```
 
@@ -36,9 +37,10 @@ sudo pacman -S wl-clipboard tesseract tesseract-data-eng libnotify \
 |---|---|
 | `wl-clipboard` | Clipboard (required) |
 | `tesseract`, `tesseract-data-<lang>` | OCR and auto-redact |
+| `zbar` | Reading QR codes and barcodes |
 | GStreamer packages, `pipewire` | Recording. NVENC is used on NVIDIA; otherwise OpenH264. |
 | `ffmpeg` | GIF export |
-| `libnotify` | "Recording saved" notifications |
+| `libnotify` | Save notifications |
 
 ## Install
 
@@ -78,6 +80,7 @@ Each of its actions can get its own key:
 | Capture Region | `loupe region` |
 | Region with Toolbar | `loupe annotate` |
 | Copy Text from Region | `loupe ocr` |
+| Read QR Code from Region | `loupe qr` |
 | Pin Region | `loupe pin` |
 | Record Region (again to stop) | `loupe record` |
 | Pick Colour | `loupe color` |
@@ -89,6 +92,7 @@ Each of its actions can get its own key:
 loupe region         drag a region, then use the toolbar (default)
 loupe annotate       same, but always shows the toolbar, even with capture_on_release on
 loupe ocr [LANGS]    drag → text to clipboard, e.g. `loupe ocr eng+deu`
+loupe qr             drag → QR code / barcode text to clipboard
 loupe pin            drag → floating pinned image
 loupe record         drag → record; run again (or press Stop) to finish
 loupe color          click a pixel → its hex colour to clipboard (C does this in any mode)
@@ -107,6 +111,7 @@ it, and Shift+drag to move it.
 | Redact | Auto-redact sensitive text | R |
 | Undo | Remove the last mark | Ctrl+Z |
 | OCR | Copy the selection's text | |
+| QR | Copy the text of QR codes and barcodes in the selection | |
 | Pin | Pin the selection | |
 | Record | Record the selection | |
 | ✓ | Copy and save the PNG | Enter, Ctrl+C |

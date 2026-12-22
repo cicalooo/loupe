@@ -12,6 +12,7 @@ pub enum Icon {
     Redact,
     Undo,
     Ocr,
+    Qr,
     Pin,
     Record,
     Save,
@@ -101,6 +102,16 @@ pub fn paint(p: &Painter, icon: Icon, b: Rect, c: Color32) {
             line(&[(5., 6.5), (11., 6.5)]);
             line(&[(5., 9.5), (9.5, 9.5)]);
         }
+        Icon::Qr => {
+            // Three finder squares and a scatter of modules.
+            for (x, y) in [(1.5, 1.5), (9.5, 1.5), (1.5, 9.5)] {
+                p.rect_stroke(Rect::from_min_size(at(x, y), vec2(5., 5.)), 0., Stroke::new(1.3, c), egui::StrokeKind::Middle);
+                p.rect_filled(Rect::from_min_size(at(x + 1.5, y + 1.5), vec2(2., 2.)), 0., c);
+            }
+            for (x, y) in [(9.5, 9.5), (12.5, 9.5), (11., 11.), (9.5, 12.5), (12.5, 12.5)] {
+                p.rect_filled(Rect::from_min_size(at(x, y), vec2(2., 2.)), 0., c);
+            }
+        }
         Icon::Pin => {
             p.circle_filled(at(11., 5.), 3.5, c);
             line(&[(8.5, 7.5), (2.5, 13.5)]);
@@ -134,7 +145,7 @@ mod tests {
     fn icons_stay_inside_their_box() {
         let all = [
             Icon::Arrow, Icon::Box, Icon::Number, Icon::Pixelate, Icon::Text, Icon::Redact,
-            Icon::Undo, Icon::Ocr, Icon::Pin, Icon::Record, Icon::Save, Icon::Cancel,
+            Icon::Undo, Icon::Ocr, Icon::Qr, Icon::Pin, Icon::Record, Icon::Save, Icon::Cancel,
             Icon::Width(0), Icon::Width(1), Icon::Width(2), Icon::Sans, Icon::Mono, Icon::Label,
         ];
         let ctx = egui::Context::default();

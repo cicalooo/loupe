@@ -17,12 +17,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: loupe [region|annotate|ocr [LANGS]|pin|record|color|full|daemon]\n  LANGS: tesseract languages, e.g. eng+deu (default: tesseract's, eng)";
+const USAGE: &str = "usage: loupe [region|annotate|ocr [LANGS]|pin|record|color|qr|full|daemon]\n  LANGS: tesseract languages, e.g. eng+deu (default: tesseract's, eng)";
 
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "region".into());
     let langs = std::env::args().nth(2);
-    let valid_mode = matches!(mode.as_str(), "region" | "annotate" | "ocr" | "pin" | "record" | "color" | "full" | "daemon");
+    let valid_mode = matches!(mode.as_str(), "region" | "annotate" | "ocr" | "pin" | "record" | "color" | "qr" | "full" | "daemon");
     if !valid_mode || langs.as_deref().is_some_and(|l| mode != "ocr" || !valid_langs(l)) || std::env::args().nth(3).is_some() {
         eprintln!("{USAGE}");
         std::process::exit(2);
@@ -89,6 +89,11 @@ fn run(mode: &str, langs: Option<&str>) -> Res<()> {
         return copy("text/plain;charset=utf-8", text.as_bytes());
     }
     let png = encode_png(&img, img.width(), img.height(), ExtendedColorType::Rgba8)?;
+    if action == Action::Qr {
+        let text = read_codes(&png)?;
+        println!("{text}");
+        return copy("text/plain;charset=utf-8", text.as_bytes());
+    }
     if let (Some(at), Action::Pin) = (at, action) {
         return pin::show(&img, at, &png);
     }
@@ -142,6 +147,7 @@ pub fn select(gfx: &mut layer::Gfx, mode: &str) -> Res<Option<(RgbaImage, egui::
         "pin" => Some(Action::Pin),
         "record" => Some(Action::Record),
         "color" => Some(Action::Color),
+        "qr" => Some(Action::Qr),
         _ => None,
     };
     let instant = fixed.is_some() || (mode == "region" && config_flag(&read_config(), "capture_on_release"));
@@ -181,6 +187,26 @@ fn encode_png(raw: &[u8], w: u32, h: u32, color: ExtendedColorType) -> Res<Vec<u
     // Fast compression: encode time is on the hotkey's critical path; disk is cheap.
     PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Adaptive).write_image(raw, w, h, color)?;
     Ok(out)
+}
+
+/// The QR codes and barcodes zbar finds in a PNG, one per line.
+fn read_codes(png: &[u8]) -> Res<String> {
+    let out = Command::new("zbarimg")
+        .args(["--raw", "-q", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("zbarimg (install zbar): {e}"))
+        .and_then(|mut c| {
+            let written = c.stdin.take().unwrap().write_all(png); // stdin drops here: zbarimg reads to EOF
+            written.and_then(|_| c.wait_with_output()).map_err(|e| format!("zbarimg: {e}"))
+        })?;
+    let text = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+    // zbarimg exits 4 when the image holds no code.
+    if !out.status.success() || text.is_empty() {
+        return Err("no QR code or barcode found".into());
+    }
+    Ok(text)
 }
 
 /// Tesseract is tuned for dark-on-light print at ~300 DPI; screen text is small and often light-on-dark.
@@ -241,6 +267,17 @@ mod tests {
         assert!(!config_flag("# capture_on_release = true", "capture_on_release"));
         assert!(config_flag("capture_on_release=off\ncapture_on_release = Yes # later wins", "capture_on_release"));
         assert!(!config_flag("", "capture_on_release"));
+    }
+
+    /// Needs zbar and qrencode: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn reads_qr_codes_with_zbar() {
+        let qr = Command::new("qrencode").args(["-o", "-", "hello loupe"]).output().unwrap().stdout;
+        assert_eq!(read_codes(&qr).unwrap(), "hello loupe");
+        let blank = RgbaImage::from_pixel(40, 40, image::Rgba([255; 4]));
+        let png = encode_png(&blank, 40, 40, ExtendedColorType::Rgba8).unwrap();
+        assert_eq!(read_codes(&png).unwrap_err().to_string(), "no QR code or barcode found");
     }
 
     #[test]

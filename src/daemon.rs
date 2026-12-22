@@ -34,7 +34,7 @@ pub fn serve() -> Res<()> {
         let mut mode = String::new();
         BufReader::new(&conn).read_line(&mut mode)?;
         let mode = mode.trim();
-        if !matches!(mode, "region" | "annotate" | "ocr" | "pin" | "record" | "color") {
+        if !matches!(mode, "region" | "annotate" | "ocr" | "pin" | "record" | "color" | "qr") {
             let _ = writeln!(conn, "error unknown mode {mode:?}");
             continue;
         }

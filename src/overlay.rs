@@ -27,10 +27,11 @@ pub enum Action {
     Pin,
     Record,
     Color, // the crop is the 1×1 pixel under the cursor
+    Qr,
 }
 
 impl Action {
-    pub const ALL: [Action; 5] = [Action::Save, Action::Ocr, Action::Pin, Action::Record, Action::Color];
+    pub const ALL: [Action; 6] = [Action::Save, Action::Ocr, Action::Pin, Action::Record, Action::Color, Action::Qr];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -39,6 +40,7 @@ impl Action {
             Action::Pin => "pin",
             Action::Record => "record",
             Action::Color => "color",
+            Action::Qr => "qr",
         }
     }
 
@@ -381,6 +383,9 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool, pick: bool) 
                             ui.separator();
                             if icons::button(ui, Icon::Ocr, false, true, "Copy text (OCR)").clicked() {
                                 done = Some(Action::Ocr);
+                            }
+                            if icons::button(ui, Icon::Qr, false, true, "Read QR code or barcode").clicked() {
+                                done = Some(Action::Qr);
                             }
                             if icons::button(ui, Icon::Pin, false, true, "Pin above windows").clicked() {
                                 done = Some(Action::Pin);

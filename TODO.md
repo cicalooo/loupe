@@ -21,3 +21,4 @@
 - [x] GIF export: GIF button in the recording toolbar (ffmpeg palettegen/paletteuse, 15 fps).
 - [x] Region mode merged: drag → icon toolbar (markup, redact, undo, OCR, pin, record, copy & save, cancel). Enter/Ctrl+C copy & save. `capture_on_release = true` in `~/.config/loupe/loupe.conf` restores instant capture; `annotate` = region that always shows the toolbar; `ocr`/`pin`/`record` stay instant shortcuts.
 - [x] Magnifier (15×15 px zoom + hex/position) while selecting; C copies the colour under the cursor; `loupe color` picks on click.
+- [x] QR / barcode reading: toolbar button and `loupe qr` (zbarimg), text to clipboard.
