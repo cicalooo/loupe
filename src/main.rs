@@ -87,7 +87,8 @@ fn run(mode: &str, langs: Option<&str>, delay: u64) -> Res<()> {
         // the stream setup); warming it during every region selection would cost a GPU context each time.
         let spotlight = spotlight.unwrap_or_else(record::prepare);
         let path = out_path("VIDEOS", "Videos", "Screencasts", "mp4")?;
-        return record::start(spotlight, at, img.width() as f32 / at.width(), &path);
+        let opts = record::Options::from_conf(&read_config())?;
+        return record::start(spotlight, at, img.width() as f32 / at.width(), &path, &opts);
     }
     if action == Action::Color {
         let [r, g, b, _] = img.get_pixel(0, 0).0;

@@ -169,6 +169,14 @@ format = webp
 
 # Only copy screenshots to the clipboard; don't save a file.
 copy_only = true
+
+# Recording: constant frame rate (default: as the compositor delivers frames),
+# hide the cursor, stop on its own after N seconds, and add audio
+# (none, system = what you hear, mic, or both mixed; Opus in the MP4).
+record_fps = 30
+record_cursor = false
+record_max_seconds = 300
+record_audio = system
 ```
 
 loupe reads it on every capture, so you don't need to restart anything after editing it.

@@ -25,3 +25,4 @@
 - [x] `loupe last`: re-capture the previous region (kept in `$XDG_RUNTIME_DIR/loupe-last`). Arrow keys nudge the selection.
 - [x] `loupe window`: KWin's interactive picker (CaptureInteractive kind 0), with title bar, no shadow. `--delay N`.
 - [x] loupe.conf output settings: `save_dir`, `format = png|jpg|webp`, `copy_only`.
+- [x] Recording options in loupe.conf: `record_fps`, `record_cursor`, `record_max_seconds`, `record_audio = system|mic|both` (pulsesrc → Opus in the MP4).

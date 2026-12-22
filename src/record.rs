@@ -18,7 +18,43 @@ use wayland_protocols_plasma::screencast::v1::client::{
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
+const POINTER_HIDDEN: u32 = 1;
 const POINTER_EMBEDDED: u32 = 2; // draw the cursor into the clip: repro videos need it
+
+/// Recording settings from loupe.conf.
+#[derive(Debug, PartialEq)]
+pub struct Options {
+    fps: Option<u32>,      // record_fps: constant frame rate; default: as the compositor delivers
+    cursor: bool,          // record_cursor = false hides the pointer
+    audio: Audio,          // record_audio = system | mic | both
+    max_secs: Option<u64>, // record_max_seconds: stop on its own
+}
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum Audio {
+    None,
+    System,
+    Mic,
+    Both,
+}
+
+impl Options {
+    pub fn from_conf(conf: &str) -> Res<Options> {
+        let num = |k: &str, max: u64| -> Res<Option<u64>> {
+            let Some(v) = crate::config_value(conf, k) else { return Ok(None) };
+            Ok(Some(v.parse().ok().filter(|n| (1..=max).contains(n)).ok_or(format!("loupe.conf: {k} must be 1-{max}"))?))
+        };
+        let audio = match crate::config_value(conf, "record_audio").unwrap_or("none") {
+            "none" | "off" => Audio::None,
+            "system" => Audio::System,
+            "mic" => Audio::Mic,
+            "both" => Audio::Both,
+            a => return Err(format!("loupe.conf: record_audio {a:?} (none, system, mic or both)").into()),
+        };
+        let cursor = crate::config_value(conf, "record_cursor").is_none_or(|_| crate::config_flag(conf, "record_cursor"));
+        Ok(Options { fps: num("record_fps", 120)?.map(|n| n as u32), cursor, audio, max_secs: num("record_max_seconds", 86400)? })
+    }
+}
 
 fn pidfile() -> PathBuf {
     crate::runtime_file("loupe-record.pid")
@@ -68,16 +104,20 @@ pub fn prepare() -> Spotlight {
 /// or another `loupe record`.
 // shortcut: assumes the captured output sits at the compositor origin (single monitor); add the
 // output's logical position when multi-monitor capture lands.
-pub fn start(ui: Spotlight, at: egui::Rect, scale: f32, out: &Path) -> Res<()> {
+pub fn start(ui: Spotlight, at: egui::Rect, scale: f32, out: &Path, opts: &Options) -> Res<()> {
     let _ = ui.region.send((at, scale));
-    let stream = Stream::open(at, scale)?;
-    let mut child = Command::new("gst-launch-1.0").args(pipeline(&stream, out)).spawn()?;
+    let stream = Stream::open(at, scale, opts.cursor)?;
+    let mut child = Command::new("gst-launch-1.0").args(pipeline(&stream, out, opts)).spawn()?;
     std::fs::write(pidfile(), child.id().to_string())?;
+    let began = std::time::Instant::now();
 
     let mut signalled = false;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
+        }
+        if opts.max_secs.is_some_and(|m| began.elapsed().as_secs() >= m) {
+            let _ = ui.action.compare_exchange(RUNNING, STOP, Ordering::Relaxed, Ordering::Relaxed); // also closes the spotlight
         }
         if !signalled && ui.action.load(Ordering::Relaxed) != RUNNING {
             // SIGINT makes gst-launch -e finish the MP4 instead of truncating it.
@@ -176,7 +216,7 @@ struct Stream {
 }
 
 impl Stream {
-    fn open(at: egui::Rect, scale: f32) -> Res<Stream> {
+    fn open(at: egui::Rect, scale: f32, cursor: bool) -> Res<Stream> {
         let conn = Connection::connect_to_env()?;
         let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
         let qh = queue.handle();
@@ -186,7 +226,8 @@ impl Stream {
         let (w, h) = (even(at.width() * scale), even(at.height() * scale)); // H.264 4:2:0 needs even sizes
         let (x, y) = (at.min.x.round() as i32, at.min.y.round() as i32);
         let (lw, lh) = ((w as f32 / scale).round() as u32, (h as f32 / scale).round() as u32);
-        let s = sc.stream_region(x, y, lw, lh, scale as f64, POINTER_EMBEDDED, &qh, ());
+        let pointer = if cursor { POINTER_EMBEDDED } else { POINTER_HIDDEN };
+        let s = sc.stream_region(x, y, lw, lh, scale as f64, pointer, &qh, ());
         let mut st = State::default();
         while st.node.is_none() {
             queue.blocking_dispatch(&mut st)?;
@@ -197,18 +238,44 @@ impl Stream {
 }
 
 /// gst-launch arguments: PipeWire stream → H.264 (NVENC when present, encode only; else openh264) → MP4.
-fn pipeline(stream: &Stream, out: &Path) -> Vec<String> {
+fn pipeline(stream: &Stream, out: &Path, opts: &Options) -> Vec<String> {
     let (w, h) = stream.size;
     let fits_nvenc = (160..=4096).contains(&w) && (64..=4096).contains(&h); // nvh264enc caps limits
     let nvenc = fits_nvenc && Command::new("gst-inspect-1.0").args(["--exists", "nvh264enc"]).status().is_ok_and(|s| s.success());
     let enc: &[&str] = if nvenc { &["nvh264enc"] } else { &["openh264enc", "bitrate=8000000"] };
-    let mut args: Vec<String> = ["-e", "-q", "--no-position", "pipewiresrc", &format!("target-object={}", stream.serial), "do-timestamp=true"]
-        .into_iter()
-        .chain(["!", "videoconvert", "!", "videoscale", "!", &format!("video/x-raw,width={w},height={h}"), "!", "queue", "!"])
-        .map(String::from)
-        .collect();
+    let src = ["pipewiresrc".to_string(), format!("target-object={}", stream.serial), "do-timestamp=true".into()];
+    launch_args(&src, stream.size, enc, out, opts)
+}
+
+/// The gst-launch arguments for video source `src`, plus the audio branch `opts` asks for (Opus,
+/// which mp4mux takes; system audio is the default output's monitor).
+fn launch_args(src: &[String], (w, h): (u32, u32), enc: &[&str], out: &Path, opts: &Options) -> Vec<String> {
+    let caps = match opts.fps {
+        Some(f) => format!("video/x-raw,width={w},height={h},framerate={f}/1"),
+        None => format!("video/x-raw,width={w},height={h}"),
+    };
+    let rate: &[&str] = if opts.fps.is_some() { &["videorate", "!"] } else { &[] };
+    let mut args: Vec<String> = ["-e", "-q", "--no-position"].map(String::from).to_vec();
+    args.extend(src.iter().cloned());
+    args.extend(["!", "videoconvert", "!", "videoscale", "!"].map(String::from));
+    args.extend(rate.iter().map(|s| s.to_string()));
+    args.extend([caps, "!".into(), "queue".into(), "!".into()]);
     args.extend(enc.iter().map(|s| s.to_string()));
-    args.extend(["!", "h264parse", "!", "mp4mux", "!", "filesink", &format!("location={}", out.display())].map(String::from));
+    args.extend(["!", "h264parse", "!", "mp4mux", "name=mux", "!", "filesink", &format!("location={}", out.display())].map(String::from));
+    let system: &[&str] = &["pulsesrc", "device=@DEFAULT_MONITOR@"];
+    let mic: &[&str] = &["pulsesrc"];
+    let opus: &[&str] = &["audioconvert", "!", "audioresample", "!", "opusenc", "!", "mux."];
+    let branch = |src: &[&str], tail: &[&str]| src.iter().chain(&["!", "queue", "!"]).chain(tail).map(|s| s.to_string()).collect::<Vec<_>>();
+    match opts.audio {
+        Audio::None => {}
+        Audio::System => args.extend(branch(system, opus)),
+        Audio::Mic => args.extend(branch(mic, opus)),
+        Audio::Both => {
+            args.extend(["audiomixer", "name=amix", "!"].iter().chain(opus).map(|s| s.to_string()));
+            args.extend(branch(system, &["audioconvert", "!", "amix."]));
+            args.extend(branch(mic, &["audioconvert", "!", "amix."]));
+        }
+    }
     args
 }
 
@@ -290,6 +357,46 @@ impl Dispatch<ZkdeScreencastStreamUnstableV1, ()> for State {
 mod tests {
     use super::*;
 
+    #[test]
+    fn reads_recording_options() {
+        let o = Options::from_conf("").unwrap();
+        assert_eq!(o, Options { fps: None, cursor: true, audio: Audio::None, max_secs: None });
+        let o = Options::from_conf("record_fps = 30\nrecord_cursor = false\nrecord_audio = both\nrecord_max_seconds = 90").unwrap();
+        assert_eq!(o, Options { fps: Some(30), cursor: false, audio: Audio::Both, max_secs: Some(90) });
+        assert!(Options::from_conf("record_cursor = yes").unwrap().cursor);
+        for bad in ["record_fps = 0", "record_fps = 500", "record_fps = x", "record_audio = loud", "record_max_seconds = -1"] {
+            assert!(Options::from_conf(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Runs the real pipeline with test sources standing in for PipeWire and PulseAudio (CPU only,
+    /// needs gstreamer + gst-plugins-good/bad): `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn launch_args_make_a_working_pipeline() {
+        let dir = std::env::temp_dir().join(format!("loupe-gst-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = ["videotestsrc".to_string(), "num-buffers=30".into(), "is-live=true".into()];
+        for (i, audio) in [Audio::None, Audio::System, Audio::Both].into_iter().enumerate() {
+            let out = dir.join(format!("{i}.mp4"));
+            let opts = Options { fps: Some(15), cursor: true, audio, max_secs: None };
+            let args: Vec<String> = launch_args(&src, (320, 240), &["openh264enc"], &out, &opts)
+                .into_iter()
+                .flat_map(|a| match a.as_str() {
+                    // gst-launch quotes each argument, so a replacement is several arguments.
+                    "pulsesrc" => vec!["audiotestsrc".into(), "num-buffers=20".into(), "is-live=true".into()],
+                    "device=@DEFAULT_MONITOR@" => vec!["wave=sine".into()],
+                    _ => vec![a],
+                })
+                .collect();
+            let ok = Command::new("gst-launch-1.0").args(&args).status().unwrap().success();
+            let size = std::fs::metadata(&out).map_or(0, |m| m.len());
+            let _ = std::fs::remove_file(&out);
+            assert!(ok && size > 1000, "{audio:?}: ok {ok}, {size} bytes, args {args:?}");
+        }
+        let _ = std::fs::remove_dir(&dir);
+    }
+
     /// Needs a live KWin session and authorization for zkde_screencast: `cargo test -- --ignored`.
     /// Records two top-left regions for about a second each and checks MP4s were written.
     #[test]
@@ -301,9 +408,9 @@ mod tests {
     }
 
     fn record_for_a_moment(size: egui::Vec2, i: usize) {
-        let stream = Stream::open(egui::Rect::from_min_size(egui::Pos2::ZERO, size), 1.).unwrap();
+        let stream = Stream::open(egui::Rect::from_min_size(egui::Pos2::ZERO, size), 1., true).unwrap();
         let out = std::env::temp_dir().join(format!("loupe-test-{}-{i}.mp4", std::process::id()));
-        let mut child = Command::new("gst-launch-1.0").args(pipeline(&stream, &out)).spawn().unwrap();
+        let mut child = Command::new("gst-launch-1.0").args(pipeline(&stream, &out, &Options::from_conf("").unwrap())).spawn().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(1500));
         Command::new("kill").args(["-INT", &child.id().to_string()]).status().unwrap();
         assert!(child.wait().unwrap().success());
