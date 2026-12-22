@@ -17,7 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: loupe [region|annotate|ocr [LANGS]|pin|record|color|qr|last|full|daemon] [--delay SECONDS]\n  LANGS: tesseract languages, e.g. eng+deu (default: tesseract's, eng)\n  --delay: wait 1-60 s before capturing (open a menu meanwhile)";
+const USAGE: &str = "usage: loupe [region|annotate|ocr [LANGS]|pin|record|color|qr|window|last|full|daemon] [--delay SECONDS]\n  LANGS: tesseract languages, e.g. eng+deu (default: tesseract's, eng)\n  --delay: wait 1-60 s before capturing (open a menu meanwhile)";
 
 fn main() {
     let Some((mode, langs, delay)) = parse_args(std::env::args().skip(1).collect()) else {
@@ -40,7 +40,7 @@ fn parse_args(mut args: Vec<String>) -> Option<(String, Option<String>, u64)> {
     let mut args = args.into_iter();
     let mode = args.next().unwrap_or_else(|| "region".into());
     let langs = args.next();
-    let valid_mode = matches!(mode.as_str(), "region" | "annotate" | "ocr" | "pin" | "record" | "color" | "qr" | "last" | "full" | "daemon");
+    let valid_mode = matches!(mode.as_str(), "region" | "annotate" | "ocr" | "pin" | "record" | "color" | "qr" | "window" | "last" | "full" | "daemon");
     let ok = valid_mode && args.next().is_none() && langs.as_deref().is_none_or(|l| mode == "ocr" && valid_langs(l));
     ok.then_some((mode, langs, delay))
 }
@@ -61,6 +61,11 @@ fn run(mode: &str, langs: Option<&str>, delay: u64) -> Res<()> {
     let spotlight = (mode == "record").then(record::prepare); // warm its graphics during selection
     let (img, at, action) = if mode == "full" {
         (capture_rgba()?, None, Action::Save)
+    } else if mode == "window" {
+        let Some(shot) = capture::pick_window()? else {
+            return Ok(()); // Esc in KWin's picker
+        };
+        (RgbaImage::from_raw(shot.width, shot.height, shot.rgba).ok_or("capture size mismatch")?, None, Action::Save)
     } else if mode == "last" {
         let img = capture_rgba()?;
         let saved = std::fs::read_to_string(runtime_file("loupe-last")).unwrap_or_default();
@@ -336,6 +341,7 @@ mod tests {
         assert_eq!(p("region --delay 3"), Some(("region".into(), None, 3)));
         assert_eq!(p("--delay 5 ocr deu"), Some(("ocr".into(), Some("deu".into()), 5)));
         assert_eq!(p("--delay 2"), Some(("region".into(), None, 2)));
+        assert_eq!(p("window --delay 2"), Some(("window".into(), None, 2)));
         for bad in ["bogus", "region eng", "ocr eng extra", "region --delay", "region --delay 0", "region --delay 61", "region --delay x", "ocr ../x"] {
             assert_eq!(p(bad), None, "{bad:?}");
         }

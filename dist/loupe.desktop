@@ -9,7 +9,7 @@ Categories=Utility;
 # KWin grants these restricted interfaces only to a caller whose exe matches this file's Exec path.
 X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2
 X-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1
-Actions=Region;Annotate;OCR;QR;Pin;Record;Color;Last;Full;
+Actions=Region;Annotate;OCR;QR;Pin;Record;Color;Window;Last;Full;
 
 [Desktop Action Region]
 Name=Capture Region
@@ -38,6 +38,10 @@ Exec=@BIN@ record
 [Desktop Action Color]
 Name=Pick Colour (hex to clipboard)
 Exec=@BIN@ color
+
+[Desktop Action Window]
+Name=Capture a Window (click it)
+Exec=@BIN@ window
 
 [Desktop Action Last]
 Name=Capture Last Region Again

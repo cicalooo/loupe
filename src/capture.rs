@@ -20,6 +20,19 @@ const RGBA8888_PREMUL: u32 = 18;
 
 // shortcut: active screen only (no cross-monitor drag); upgrade to CaptureWorkspace + one viewport per output.
 pub fn active_screen() -> Result<Shot, Box<dyn std::error::Error>> {
+    capture(None)
+}
+
+/// KWin's own picker: click a window to capture it (with its title bar), Esc to cancel. None if cancelled.
+pub fn pick_window() -> Result<Option<Shot>, Box<dyn std::error::Error>> {
+    match capture(Some(0)) {
+        Err(e) if e.to_string().contains("Cancelled") => Ok(None),
+        r => r.map(Some),
+    }
+}
+
+/// `CaptureActiveScreen`, or `CaptureInteractive` of `kind` (0 = window).
+fn capture(interactive: Option<u32>) -> Result<Shot, Box<dyn std::error::Error>> {
     let (mut rx, tx) = pipe()?;
     // KWin writes after replying, and a 4K frame overflows the pipe buffer: drain concurrently.
     let reader = std::thread::spawn(move || {
@@ -31,17 +44,21 @@ pub fn active_screen() -> Result<Shot, Box<dyn std::error::Error>> {
     let opts: HashMap<&str, Value> = HashMap::from([
         ("native-resolution", Value::from(true)),
         ("include-cursor", Value::from(false)),
+        ("include-decoration", Value::from(true)),
+        ("include-shadow", Value::from(false)),
     ]);
-    let reply = conn.call_method(
-        Some("org.kde.KWin"),
-        "/org/kde/KWin/ScreenShot2",
-        Some("org.kde.KWin.ScreenShot2"),
-        "CaptureActiveScreen",
-        &(opts, Fd::from(tx.as_fd())),
-    );
+    let fd = Fd::from(tx.as_fd());
+    let (dest, path, iface) = (Some("org.kde.KWin"), "/org/kde/KWin/ScreenShot2", Some("org.kde.KWin.ScreenShot2"));
+    let reply = match interactive {
+        None => conn.call_method(dest, path, iface, "CaptureActiveScreen", &(opts, fd)),
+        Some(kind) => conn.call_method(dest, path, iface, "CaptureInteractive", &(kind, opts, fd)),
+    };
     drop(tx); // our write end must close or read_to_end never sees EOF
     let meta: HashMap<String, OwnedValue> = reply
-        .map_err(|e| format!("{e}\n(KWin only allows the exe named in ~/.local/share/applications/loupe.desktop: run `make install` and use ~/.local/bin/loupe)"))?
+        .map_err(|e| match e {
+            zbus::Error::MethodError(name, ..) if name.as_str().ends_with("Cancelled") => "Cancelled".to_string(),
+            e => format!("{e}\n(KWin only allows the exe named in loupe.desktop's Exec: run `make install` and use the installed loupe)"),
+        })?
         .body()
         .deserialize()?;
     let data = reader.join().expect("reader thread panicked")?;

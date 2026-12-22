@@ -84,6 +84,7 @@ Each of its actions can get its own key:
 | Pin Region | `loupe pin` |
 | Record Region (again to stop) | `loupe record` |
 | Pick Colour | `loupe color` |
+| Capture a Window | `loupe window` |
 | Capture Last Region | `loupe last` |
 | Capture Active Screen | `loupe full` |
 
@@ -97,6 +98,7 @@ loupe qr             drag → QR code / barcode text to clipboard
 loupe pin            drag → floating pinned image
 loupe record         drag → record; run again (or press Stop) to finish
 loupe color          click a pixel → its hex colour to clipboard (C does this in any mode)
+loupe window         click a window (KWin's picker) → file + clipboard; Esc cancels
 loupe last           the previous region again → file + clipboard, no UI (before/after shots)
 loupe full           active screen → file + clipboard, no UI
 ```
