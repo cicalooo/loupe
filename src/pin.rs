@@ -26,10 +26,8 @@ pub fn show(img: &RgbaImage, at: Rect, png: &[u8]) -> Result<(), Box<dyn std::er
             if close {
                 return Step::Done;
             }
-            if copy {
-                if let Err(e) = crate::copy("image/png", png) {
-                    eprintln!("loupe: {e}");
-                }
+            if copy && let Err(e) = crate::copy("image/png", png) {
+                eprintln!("loupe: {e}");
             }
             // Pointer coords are surface-local, so the offset from the grab point is the move. Only act on
             // real motion: moving the surface triggers a repaint with no new events, and reusing the stale
@@ -44,11 +42,9 @@ pub fn show(img: &RgbaImage, at: Rect, png: &[u8]) -> Result<(), Box<dyn std::er
             if !down || gone {
                 grab = None;
             }
-            if let (Some(g), Some(q)) = (grab, moved) {
-                if q != g {
-                    pos += q - g;
-                    ui.ctx().send_viewport_cmd(ViewportCommand::OuterPosition(pos));
-                }
+            if let (Some(g), Some(q)) = (grab, moved) && q != g {
+                pos += q - g;
+                ui.ctx().send_viewport_cmd(ViewportCommand::OuterPosition(pos));
             }
             ui.ctx().set_cursor_icon(CursorIcon::Move);
             Step::Continue

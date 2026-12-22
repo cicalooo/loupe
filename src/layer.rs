@@ -484,10 +484,8 @@ impl SeatHandler for State {
         if cap == Capability::Keyboard {
             _ = self.seats.get_keyboard(qh, &seat, None);
         }
-        if cap == Capability::Pointer {
-            if let Ok(p) = self.seats.get_pointer(qh, &seat) {
-                self.shape_device = self.cursor_shapes.as_ref().map(|m| m.get_shape_device(&p, qh));
-            }
+        if cap == Capability::Pointer && let Ok(p) = self.seats.get_pointer(qh, &seat) {
+            self.shape_device = self.cursor_shapes.as_ref().map(|m| m.get_shape_device(&p, qh));
         }
     }
     fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, _: Capability) {}

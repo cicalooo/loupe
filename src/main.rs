@@ -165,8 +165,7 @@ fn read_config() -> String {
 fn config_flag(conf: &str, key: &str) -> bool {
     conf.lines()
         .filter_map(|l| l.split('#').next()?.split_once('='))
-        .filter(|(k, _)| k.trim() == key)
-        .last()
+        .rfind(|(k, _)| k.trim() == key)
         .is_some_and(|(_, v)| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "yes" | "1" | "on"))
 }
 

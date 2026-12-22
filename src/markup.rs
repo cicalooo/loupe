@@ -46,7 +46,7 @@ pub fn pixelate(img: &mut RgbaImage, r: Crop) {
 
 /// Source-over composite of a premultiplied RGBA layer (same size as `img`) onto `img`.
 pub fn blend_premul(img: &mut RgbaImage, layer: &[u8]) {
-    for (d, s) in img.as_mut().chunks_exact_mut(4).zip(layer.chunks_exact(4)) {
+    for (d, s) in img.as_mut().as_chunks_mut::<4>().0.iter_mut().zip(layer.as_chunks::<4>().0) {
         let inv = 255 - s[3] as u32;
         for c in 0..4 {
             d[c] = (s[c] as u32 + (d[c] as u32 * inv + 127) / 255).min(255) as u8;

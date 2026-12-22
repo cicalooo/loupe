@@ -275,10 +275,8 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool) -> Result<Op
             if let Some(e) = grab.map(|g| g.0).or(hover) {
                 ui.ctx().set_cursor_icon(cursor_for(e));
             }
-            if pressed && drag.is_none() && typing.is_none() {
-                if let Some(e) = hover {
-                    grab = Some((e, s, now.unwrap()));
-                }
+            if pressed && drag.is_none() && typing.is_none() && let Some(e) = hover {
+                grab = Some((e, s, now.unwrap()));
             }
             if let (Some((e, s0, at)), Some(q)) = (grab, now) {
                 s = move_edges(s0, e, q - at, screen);

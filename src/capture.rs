@@ -68,7 +68,7 @@ pub fn to_rgba(data: &[u8], w: u32, h: u32, stride: u32, format: u32) -> Result<
     }
     let mut out = Vec::with_capacity(w * h * 4);
     for row in data.chunks(stride).take(h) {
-        for p in row[..w * 4].chunks_exact(4) {
+        for p in row[..w * 4].as_chunks::<4>().0 {
             let (mut r, mut g, mut b) = if bgra { (p[2], p[1], p[0]) } else { (p[0], p[1], p[2]) };
             let a = if format == RGB32 || format == RGBX8888 { 255 } else { p[3] };
             if premul && a != 0 && a != 255 {
