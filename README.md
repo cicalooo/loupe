@@ -58,6 +58,16 @@ KWin only lets a program take screenshots if a desktop entry grants it, matched 
 path. Always run the installed `~/.local/bin/loupe`, and run `make install` again after rebuilding;
 it also restarts the daemon.
 
+### As an Arch package
+
+`dist/arch/PKGBUILD` builds `loupe-screenshot-git` from this repository. It installs to `/usr`, and
+it conflicts with GNOME's image viewer, `extra/loupe`, which also installs `/usr/bin/loupe`.
+
+```sh
+cd dist/arch && makepkg -si
+systemctl --user enable --now loupe.service
+```
+
 ### Hotkeys
 
 Go to **System Settings → Keyboard → Shortcuts → Add New → Application…** and pick **Loupe**.
