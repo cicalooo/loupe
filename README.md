@@ -1,0 +1,163 @@
+# loupe
+
+A fast screenshot, OCR and screen-recording tool for **KDE Plasma 6 on Wayland**, written in Rust.
+
+Press a hotkey and the screen freezes, so you can select, mark up, copy text from, pin or record a region.
+loupe calls KWin's screenshot interface directly and keeps a small daemon running, so the overlay
+is up about 55 ms after the hotkey. On the author's machine a full-screen capture to file and
+clipboard takes about 50 ms, against about 500 ms for Spectacle.
+
+<!-- Example image goes here. -->
+
+## Features
+
+- **Region capture.** The screen freezes and dims at once, with no compositor animation. Drag a region, then copy and save it with Enter or Ctrl+C.
+- **Markup:** arrows, boxes, numbered steps, pixelation and text. Each mark has its own colour, size and text style.
+- **Auto-redact.** One click pixelates email addresses, IP addresses, API keys and tokens that OCR finds in the selection.
+- **Copy text (OCR).** Runs Tesseract on the region and puts the text on the clipboard. It handles light-on-dark terminal text.
+- **Pin.** Floats the region above your windows as a reference. Drag it to move, Ctrl+C copies it, and Esc or right-click closes it.
+- **Record.** Records the region to MP4 or GIF, using NVENC when available. The rest of the screen stays dimmed and a small toolbar shows a clock with Stop, GIF and Cancel buttons. None of this appears in the video.
+- **Clipboard.** Images, text and recordings land on the clipboard as soon as they're done. Files are saved under your XDG Pictures and Videos folders.
+
+## Requirements
+
+- KDE Plasma 6 on Wayland. loupe uses KWin's `ScreenShot2` and screencast interfaces.
+- A Rust toolchain to build (`rustup` or `rust`).
+
+Runtime tools on Arch Linux:
+
+```sh
+sudo pacman -S wl-clipboard tesseract tesseract-data-eng libnotify \
+  gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugin-pipewire pipewire ffmpeg
+```
+
+| Package | Needed for |
+|---|---|
+| `wl-clipboard` | Clipboard (required) |
+| `tesseract`, `tesseract-data-<lang>` | OCR and auto-redact |
+| GStreamer packages, `pipewire` | Recording. NVENC is used on NVIDIA; otherwise OpenH264. |
+| `ffmpeg` | GIF export |
+| `libnotify` | "Recording saved" notifications |
+
+## Install
+
+```sh
+git clone https://github.com/cicalooo/loupe
+cd loupe
+make install
+```
+
+`make install` puts these files in place:
+
+- the binary at `~/.local/bin/loupe`
+- a desktop entry in `~/.local/share/applications`
+- a systemd user service, `loupe.service`, which it enables and starts
+
+KWin only lets a program take screenshots if a desktop entry grants it, matched by the program's
+path. Always run the installed `~/.local/bin/loupe`, and run `make install` again after rebuilding;
+it also restarts the daemon.
+
+### Hotkeys
+
+Go to **System Settings → Keyboard → Shortcuts → Add New → Application…** and pick **Loupe**.
+Each of its actions can get its own key:
+
+| Action | Command |
+|---|---|
+| Capture Region | `loupe region` |
+| Region with Toolbar | `loupe annotate` |
+| Copy Text from Region | `loupe ocr` |
+| Pin Region | `loupe pin` |
+| Record Region (again to stop) | `loupe record` |
+| Capture Active Screen | `loupe full` |
+
+## Usage
+
+```
+loupe region         drag a region, then use the toolbar (default)
+loupe annotate       same, but always shows the toolbar, even with capture_on_release on
+loupe ocr [LANGS]    drag → text to clipboard, e.g. `loupe ocr eng+deu`
+loupe pin            drag → floating pinned image
+loupe record         drag → record; run again (or press Stop) to finish
+loupe full           active screen → file + clipboard, no UI
+```
+
+### The region toolbar
+
+After you drag a selection, it stays on screen with a toolbar. Drag its edges or corners to resize
+it, and Shift+drag to move it.
+
+| Icon | Action | Key |
+|---|---|---|
+| Arrow, box, numbered step, pixelate, text | Markup tools | A, B, N, P, T |
+| Colour dot | Style panel: 8 colours, small/medium/large, text font (sans/mono) and background (outline/filled label) | 1–8, `[` `]` |
+| Redact | Auto-redact sensitive text | R |
+| Undo | Remove the last mark | Ctrl+Z |
+| OCR | Copy the selection's text | |
+| Pin | Pin the selection | |
+| Record | Record the selection | |
+| ✓ | Copy and save the PNG | Enter, Ctrl+C |
+| ✕ | Cancel | Esc |
+
+With the text tool, click to place text and type. Enter or a click elsewhere commits it, and Esc
+discards it.
+
+### Recording
+
+While recording, everything outside the region stays dimmed behind a red frame. A toolbar outside
+the region shows the elapsed time and three buttons:
+
+- **Stop** saves an MP4.
+- **GIF** saves a GIF instead.
+- **Cancel** discards the clip.
+
+The rest of the screen stays usable, since clicks pass through everywhere except the toolbar.
+Running `loupe record` again also stops and saves. Recordings go to `~/Videos/Screencasts/`, and the
+file is copied to the clipboard so you can paste it into a chat or file manager.
+
+### Output
+
+| What | Where |
+|---|---|
+| Screenshots | `$XDG_PICTURES_DIR/Screenshots/loupe-<timestamp>.png`, plus the clipboard |
+| Recordings | `$XDG_VIDEOS_DIR/Screencasts/loupe-<timestamp>.mp4` (or `.gif`), plus the clipboard as a file |
+| OCR text | Clipboard (and stdout) |
+
+## Configuration
+
+Optional file: `~/.config/loupe/loupe.conf`
+
+```ini
+# Confirm the region as soon as the mouse is released, instead of showing the toolbar.
+capture_on_release = true
+```
+
+loupe reads it on every capture, so you don't need to restart anything after editing it.
+
+## The daemon
+
+`loupe.service` keeps the graphics stack warm, which removes about 80 ms of GPU-driver start-up
+from every hotkey press. Without it, loupe still works and just starts a little slower:
+
+```sh
+systemctl --user disable --now loupe.service   # run without the daemon
+systemctl --user enable --now loupe.service    # bring it back
+```
+
+## Limitations
+
+- Captures only the active screen; you can't drag a selection across monitors.
+- The overlay doesn't handle scroll or key repeat.
+- Markup text has no bold or italic.
+
+## Uninstall
+
+```sh
+systemctl --user disable --now loupe.service
+rm ~/.local/bin/loupe ~/.local/share/applications/loupe.desktop ~/.config/systemd/user/loupe.service
+systemctl --user daemon-reload
+```
+
+## License
+
+[GPL-3.0](LICENSE)

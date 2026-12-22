@@ -2,6 +2,10 @@
 name = "loupe"
 version = "0.1.0"
 edition = "2024"
+description = "Fast screenshot, OCR and screen-recording tool for KDE Plasma 6 on Wayland"
+license = "GPL-3.0-only"
+repository = "https://github.com/cicalooo/loupe"
+readme = "README.md"
 
 [dependencies]
 egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
