@@ -17,20 +17,32 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: loupe [region|annotate|ocr [LANGS]|pin|record|color|qr|last|full|daemon]\n  LANGS: tesseract languages, e.g. eng+deu (default: tesseract's, eng)";
+const USAGE: &str = "usage: loupe [region|annotate|ocr [LANGS]|pin|record|color|qr|last|full|daemon] [--delay SECONDS]\n  LANGS: tesseract languages, e.g. eng+deu (default: tesseract's, eng)\n  --delay: wait 1-60 s before capturing (open a menu meanwhile)";
 
 fn main() {
-    let mode = std::env::args().nth(1).unwrap_or_else(|| "region".into());
-    let langs = std::env::args().nth(2);
-    let valid_mode = matches!(mode.as_str(), "region" | "annotate" | "ocr" | "pin" | "record" | "color" | "qr" | "last" | "full" | "daemon");
-    if !valid_mode || langs.as_deref().is_some_and(|l| mode != "ocr" || !valid_langs(l)) || std::env::args().nth(3).is_some() {
+    let Some((mode, langs, delay)) = parse_args(std::env::args().skip(1).collect()) else {
         eprintln!("{USAGE}");
         std::process::exit(2);
-    }
-    if let Err(e) = run(&mode, langs.as_deref()) {
+    };
+    if let Err(e) = run(&mode, langs.as_deref(), delay) {
         eprintln!("loupe: {e}");
         std::process::exit(1);
     }
+}
+
+/// `[MODE [LANGS]] [--delay N]` → mode (default region), OCR languages, delay seconds.
+fn parse_args(mut args: Vec<String>) -> Option<(String, Option<String>, u64)> {
+    let mut delay = 0;
+    if let Some(i) = args.iter().position(|a| a == "--delay") {
+        delay = args.get(i + 1)?.parse().ok().filter(|d| (1..=60).contains(d))?;
+        args.drain(i..i + 2);
+    }
+    let mut args = args.into_iter();
+    let mode = args.next().unwrap_or_else(|| "region".into());
+    let langs = args.next();
+    let valid_mode = matches!(mode.as_str(), "region" | "annotate" | "ocr" | "pin" | "record" | "color" | "qr" | "last" | "full" | "daemon");
+    let ok = valid_mode && args.next().is_none() && langs.as_deref().is_none_or(|l| mode == "ocr" && valid_langs(l));
+    ok.then_some((mode, langs, delay))
 }
 
 /// Tesseract language list like `eng` or `eng+deu+chi_sim`.
@@ -38,13 +50,14 @@ fn valid_langs(l: &str) -> bool {
     l.split('+').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
 }
 
-fn run(mode: &str, langs: Option<&str>) -> Res<()> {
+fn run(mode: &str, langs: Option<&str>, delay: u64) -> Res<()> {
     if mode == "daemon" {
         return daemon::serve();
     }
     if mode == "record" && record::stop_running() {
         return Ok(()); // this invocation was the "stop" press
     }
+    std::thread::sleep(std::time::Duration::from_secs(delay));
     let spotlight = (mode == "record").then(record::prepare); // warm its graphics during selection
     let (img, at, action) = if mode == "full" {
         (capture_rgba()?, None, Action::Save)
@@ -313,6 +326,19 @@ mod tests {
         let blank = RgbaImage::from_pixel(40, 40, image::Rgba([255; 4]));
         let png = encode_png(&blank, 40, 40, ExtendedColorType::Rgba8).unwrap();
         assert_eq!(read_codes(&png).unwrap_err().to_string(), "no QR code or barcode found");
+    }
+
+    #[test]
+    fn parses_mode_langs_and_delay() {
+        let p = |a: &str| parse_args(a.split_whitespace().map(String::from).collect());
+        assert_eq!(p(""), Some(("region".into(), None, 0)));
+        assert_eq!(p("ocr eng+deu"), Some(("ocr".into(), Some("eng+deu".into()), 0)));
+        assert_eq!(p("region --delay 3"), Some(("region".into(), None, 3)));
+        assert_eq!(p("--delay 5 ocr deu"), Some(("ocr".into(), Some("deu".into()), 5)));
+        assert_eq!(p("--delay 2"), Some(("region".into(), None, 2)));
+        for bad in ["bogus", "region eng", "ocr eng extra", "region --delay", "region --delay 0", "region --delay 61", "region --delay x", "ocr ../x"] {
+            assert_eq!(p(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

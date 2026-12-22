@@ -101,6 +101,9 @@ loupe last           the previous region again → file + clipboard, no UI (befo
 loupe full           active screen → file + clipboard, no UI
 ```
 
+Add `--delay SECONDS` (1–60) to any of them to wait before the screen freezes, so you can open a menu
+or hover a tooltip first: `loupe region --delay 3`.
+
 ### The region toolbar
 
 After you drag a selection, it stays on screen with a toolbar. Drag its edges or corners to resize
