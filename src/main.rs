@@ -89,6 +89,9 @@ fn run(mode: &str, langs: Option<&str>) -> Res<()> {
     let path = out_path("PICTURES", "Pictures", "Screenshots", "png")?;
     std::fs::write(&path, &png)?;
     copy("image/png", &png)?;
+    if config_flag(&read_config(), "notify") {
+        record::notify_saved("Screenshot saved", &path.display().to_string(), &path); // the shot is its own icon
+    }
     println!("{}", path.display());
     Ok(())
 }

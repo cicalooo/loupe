@@ -16,7 +16,7 @@
 - [x] Style panel (colour dot in the toolbar): 8 colours (1-8), S/M/L size ([ ]), text font sans/mono and outline/filled label; each mark keeps its style; the last style is remembered in `$XDG_STATE_HOME/loupe/style`.
 - [x] M3 `loupe pin`: region floats above windows in place; drag, Ctrl+C, Esc/right-click.
 - [x] M3 auto-redact (R in annotate): OCR word boxes, pixelate emails/IPs/keys/tokens/JWTs.
-- [x] M4 `loupe record`: region → KWin zkde_screencast → GStreamer H.264 MP4 (NVENC or openh264); run again to stop; file URI to clipboard.
+- [x] M4 `loupe record`: region → KWin zkde_screencast → GStreamer H.264 MP4 (NVENC or openh264); run again to stop; file URI to clipboard; notification with Open / Show in folder (screenshots too with `notify = true`).
 - [x] Recording spotlight: outside of the region stays dimmed, red frame, toolbar with clock + Stop/Cancel (outside the region, click-through elsewhere).
 - [x] GIF export: GIF button in the recording toolbar (ffmpeg palettegen/paletteuse, 15 fps).
 - [x] Region mode merged: drag → icon toolbar (markup, redact, undo, OCR, pin, record, copy & save, cancel). Enter/Ctrl+C copy & save. `capture_on_release = true` in `~/.config/loupe/loupe.conf` restores instant capture; `annotate` = region that always shows the toolbar; `ocr`/`pin`/`record` stay instant shortcuts.

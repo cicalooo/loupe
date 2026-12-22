@@ -130,6 +130,10 @@ Optional file: `~/.config/loupe/loupe.conf`
 ```ini
 # Confirm the region as soon as the mouse is released, instead of showing the toolbar.
 capture_on_release = true
+
+# Show a notification after each screenshot, with Open and Show in folder buttons.
+# (Recordings always get one.)
+notify = true
 ```
 
 loupe reads it on every capture, so you don't need to restart anything after editing it.

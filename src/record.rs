@@ -8,7 +8,7 @@ use smithay_client_toolkit::reexports::client::{
 };
 use crate::layer::{Gfx, Place, Size, Step};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{mpsc, Arc};
 use wayland_protocols_plasma::screencast::v1::client::{
@@ -105,7 +105,7 @@ pub fn start(ui: Spotlight, at: egui::Rect, scale: f32, out: &Path) -> Res<()> {
         out
     };
     crate::copy("text/uri-list", format!("{}\r\n", file_uri(saved)).as_bytes())?;
-    notify("Recording saved", &saved.display().to_string());
+    notify_saved("Recording saved", "media-record", saved);
     println!("{}", saved.display());
     Ok(())
 }
@@ -246,8 +246,21 @@ fn file_uri(p: &Path) -> String {
     uri
 }
 
-fn notify(title: &str, body: &str) {
-    let _ = Command::new("notify-send").args(["-a", "loupe", "-i", "media-record", title, body]).spawn();
+/// Shell for `notify_saved`: $1 icon, $2 title, $3 path, $4 its file URI. Detached, so the action
+/// buttons keep working after loupe exits.
+const NOTIFY_SH: &str = r#"case $(notify-send -a loupe -i "$1" -A open=Open -A folder="Show in folder" "$2" "$3") in
+open) exec xdg-open "$3" ;;
+folder) exec dbus-send --session --type=method_call --dest=org.freedesktop.FileManager1 /org/freedesktop/FileManager1 org.freedesktop.FileManager1.ShowItems array:string:"$4" string: ;;
+esac"#;
+
+/// A "saved" notification with Open and Show in folder buttons.
+pub fn notify_saved(title: &str, icon: &str, path: &Path) {
+    let uri = file_uri(path);
+    let args = ["-c", NOTIFY_SH, "loupe-notify", icon, title, &path.display().to_string(), &uri];
+    let spawned = Command::new("sh").args(args).stdin(Stdio::null()).stdout(Stdio::null()).spawn();
+    if let Err(e) = spawned {
+        eprintln!("loupe: notify: {e}");
+    }
 }
 
 #[derive(Default)]
