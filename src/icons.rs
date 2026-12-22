@@ -21,6 +21,8 @@ pub enum Icon {
     Sans,
     Mono,
     Label, // text on a filled background
+    Bold,
+    Italic,
 }
 
 const RED: Color32 = Color32::from_rgb(230, 40, 40);
@@ -129,6 +131,16 @@ pub fn paint(p: &Painter, icon: Icon, b: Rect, c: Color32) {
             p.rect_filled(Rect::from_min_max(at(1., 3.), at(15., 13.)), 2., c);
             p.text(b.center(), Align2::CENTER_CENTER, "A", FontId::proportional(10.), contrast(c));
         }
+        Icon::Bold => {
+            for dx in [-0.4, 0.4] {
+                p.text(b.center() + vec2(dx, 0.), Align2::CENTER_CENTER, "B", FontId::proportional(13.), c);
+            }
+        }
+        Icon::Italic => {
+            line(&[(6.5, 3.), (12.5, 3.)]);
+            line(&[(10.5, 3.), (6.5, 13.)]);
+            line(&[(3.5, 13.), (9.5, 13.)]);
+        }
         Icon::Cancel => {
             line(&[(3.5, 3.5), (12.5, 12.5)]);
             line(&[(12.5, 3.5), (3.5, 12.5)]);
@@ -146,7 +158,7 @@ mod tests {
         let all = [
             Icon::Arrow, Icon::Box, Icon::Number, Icon::Pixelate, Icon::Text, Icon::Redact,
             Icon::Undo, Icon::Ocr, Icon::Qr, Icon::Pin, Icon::Record, Icon::Save, Icon::Cancel,
-            Icon::Width(0), Icon::Width(1), Icon::Width(2), Icon::Sans, Icon::Mono, Icon::Label,
+            Icon::Width(0), Icon::Width(1), Icon::Width(2), Icon::Sans, Icon::Mono, Icon::Label, Icon::Bold, Icon::Italic,
         ];
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {

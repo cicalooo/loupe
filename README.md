@@ -115,7 +115,7 @@ right or bottom edge.
 | Icon | Action | Key |
 |---|---|---|
 | Arrow, box, numbered step, pixelate, text | Markup tools | A, B, N, P, T |
-| Colour dot | Style panel: 8 colours, small/medium/large, text font (sans/mono) and background (outline/filled label) | 1–8, `[` `]`, scroll wheel for size |
+| Colour dot | Style panel: 8 colours, small/medium/large, text font (sans/mono), bold, italic and background (outline/filled label) | 1–8, `[` `]`, scroll wheel for size |
 | Redact | Auto-redact sensitive text | R |
 | Undo | Remove the last mark | Ctrl+Z |
 | OCR | Copy the selection's text | |
@@ -196,7 +196,6 @@ systemctl --user enable --now loupe.service    # bring it back
 ## Limitations
 
 - Captures only the active screen; you can't drag a selection across monitors.
-- Markup text has no bold or italic.
 
 ## Uninstall
 

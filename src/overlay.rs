@@ -67,11 +67,13 @@ struct Style {
     size: u8,   // 0..3 = S, M, L
     mono: bool, // text: monospace instead of sans
     label: bool, // text: on a filled box of `color` instead of a halo
+    bold: bool,   // text: faux bold (the bundled fonts have no bold face)
+    italic: bool,
 }
 
 impl Default for Style {
     fn default() -> Self {
-        Style { color: PALETTE[0].0, size: 1, mono: false, label: false }
+        Style { color: PALETTE[0].0, size: 1, mono: false, label: false, bold: false, italic: false }
     }
 }
 
@@ -86,16 +88,39 @@ impl Style {
         if self.mono { FontId::monospace(px) } else { FontId::proportional(px) }
     }
 
-    /// `r g b size mono label`, as kept in the state file.
+    /// `r g b size mono label bold italic`, as kept in the state file.
     fn to_line(self) -> String {
         let [r, g, b, _] = self.color.to_array();
-        format!("{r} {g} {b} {} {} {}\n", self.size, self.mono as u8, self.label as u8)
+        let flags = [self.mono, self.label, self.bold, self.italic].map(|f| if f { " 1" } else { " 0" }).concat();
+        format!("{r} {g} {b} {}{flags}\n", self.size)
     }
 
     fn from_line(l: &str) -> Option<Style> {
         let v: Vec<u8> = l.split_whitespace().map(|x| x.parse().ok()).collect::<Option<_>>()?;
-        let [r, g, b, size, mono, label] = v[..] else { return None };
-        (size < 3 && mono < 2 && label < 2).then(|| Style { color: Color32::from_rgb(r, g, b), size, mono: mono == 1, label: label == 1 })
+        let (&[r, g, b, size], flags) = (v.get(..4)?.try_into().ok()?, &v[4..]);
+        // Older files lack bold and italic.
+        let [mono, label, bold, italic] = match *flags {
+            [m, l] => [m, l, 0, 0],
+            [m, l, b, i] => [m, l, b, i],
+            _ => return None,
+        };
+        let ok = size < 3 && [mono, label, bold, italic].iter().all(|&f| f < 2);
+        ok.then(|| Style { color: Color32::from_rgb(r, g, b), size, mono: mono == 1, label: label == 1, bold: bold == 1, italic: italic == 1 })
+    }
+
+    /// `t` laid out in this style's font (italic if set) and `color`.
+    fn galley(self, p: &egui::Painter, t: &str, color: Color32) -> std::sync::Arc<egui::Galley> {
+        let format = egui::TextFormat { font_id: self.font(), color, italics: self.italic, ..Default::default() };
+        p.layout_job(egui::text::LayoutJob::single_section(t.to_owned(), format))
+    }
+
+    /// Draws `t` at `q`, twice side by side when bold.
+    fn text(self, p: &egui::Painter, q: Pos2, t: &str, color: Color32) {
+        let galley = self.galley(p, t, color);
+        if self.bold {
+            p.galley(q + vec2(0.06 * self.font().size, 0.), galley.clone(), color);
+        }
+        p.galley(q, galley, color);
     }
 
     /// `$XDG_STATE_HOME/loupe/style` (or ~/.local/state/...): the last style, so the next capture starts with it.
@@ -494,6 +519,12 @@ fn style_panel(ctx: &egui::Context, at: Pos2, style: &mut Style) -> Rect {
                     if icons::button(ui, Icon::Label, style.label, true, "Text: filled label (off: outline)").clicked() {
                         style.label = !style.label;
                     }
+                    if icons::button(ui, Icon::Bold, style.bold, true, "Text: bold").clicked() {
+                        style.bold = !style.bold;
+                    }
+                    if icons::button(ui, Icon::Italic, style.italic, true, "Text: italic").clicked() {
+                        style.italic = !style.italic;
+                    }
                 });
             })
         })
@@ -524,16 +555,16 @@ fn draw(p: &egui::Painter, m: &Mark) {
         Mark::Text(q, ref t, st) => {
             let ink = icons::contrast(st.color);
             if st.label {
-                let galley = p.layout_no_wrap(t.clone(), st.font(), ink);
+                let size = st.galley(p, t, ink).size() + vec2(if st.bold { 0.06 * st.font().size } else { 0. }, 0.);
                 let pad = vec2(6., 3.) * st.k();
-                p.rect_filled(Rect::from_min_size(q - pad, galley.size() + pad * 2.), 4. * st.k(), st.color);
-                p.galley(q, galley, ink);
+                p.rect_filled(Rect::from_min_size(q - pad, size + pad * 2.), 4. * st.k(), st.color);
+                st.text(p, q, t, ink);
             } else {
                 // A contrasting halo keeps the text readable on any background.
                 for d in [vec2(-1., 0.), vec2(1., 0.), vec2(0., -1.), vec2(0., 1.)] {
-                    p.text(q + d, Align2::LEFT_TOP, t, st.font(), ink);
+                    st.text(p, q + d, t, ink);
                 }
-                p.text(q, Align2::LEFT_TOP, t, st.font(), st.color);
+                st.text(p, q, t, st.color);
             }
         }
         Mark::Pixelate(..) => {}
@@ -669,10 +700,12 @@ mod tests {
 
     #[test]
     fn style_round_trips_through_its_state_line() {
-        let s = Style { color: Color32::from_rgb(1, 2, 3), size: 2, mono: true, label: false };
+        let s = Style { color: Color32::from_rgb(1, 2, 3), size: 2, mono: true, label: false, bold: true, italic: false };
         assert_eq!(Style::from_line(&s.to_line()), Some(s));
         assert_eq!(Style::from_line(&Style::default().to_line()), Some(Style::default()));
-        for bad in ["", "1 2 3 4 5", "1 2 3 3 0 0", "1 2 3 1 2 0", "300 0 0 1 0 0", "1 2 3 1 0 0 9", "a b c d e f"] {
+        let old = Style { color: Color32::from_rgb(1, 2, 3), size: 1, mono: false, label: true, bold: false, italic: false };
+        assert_eq!(Style::from_line("1 2 3 1 0 1"), Some(old)); // a file from before bold/italic
+        for bad in ["", "1 2 3", "1 2 3 4 5", "1 2 3 3 0 0", "1 2 3 1 2 0", "300 0 0 1 0 0", "1 2 3 1 0 0 9", "1 2 3 1 0 0 1 2", "a b c d e f"] {
             assert_eq!(Style::from_line(bad), None, "{bad:?}");
         }
     }

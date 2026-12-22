@@ -26,3 +26,4 @@
 - [x] `loupe window`: KWin's interactive picker (CaptureInteractive kind 0), with title bar, no shadow. `--delay N`.
 - [x] loupe.conf output settings: `save_dir`, `format = png|jpg|webp`, `copy_only`.
 - [x] Recording options in loupe.conf: `record_fps`, `record_cursor`, `record_max_seconds`, `record_audio = system|mic|both` (pulsesrc → Opus in the MP4).
+- [x] Text bold (faux: drawn twice, the bundled fonts have no bold face) and italic (egui skew).
