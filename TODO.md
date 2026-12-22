@@ -13,7 +13,7 @@
 - [x] M2 `loupe annotate`: arrow, box, numbered steps, pixelate, undo (Ctrl+Z), Enter/Ctrl+C to finish.
 - [x] Text tool (T): click, type, Enter or click elsewhere commits, Esc drops it.
 - [x] Resize the selection by its edges/corners, Shift+drag to move; cursor shows the grip.
-- [x] Style panel (colour dot in the toolbar): 8 colours (1-8), S/M/L size ([ ]), text font sans/mono and outline/filled label; each mark keeps its style.
+- [x] Style panel (colour dot in the toolbar): 8 colours (1-8), S/M/L size ([ ]), text font sans/mono and outline/filled label; each mark keeps its style; the last style is remembered in `$XDG_STATE_HOME/loupe/style`.
 - [x] M3 `loupe pin`: region floats above windows in place; drag, Ctrl+C, Esc/right-click.
 - [x] M3 auto-redact (R in annotate): OCR word boxes, pixelate emails/IPs/keys/tokens/JWTs.
 - [x] M4 `loupe record`: region → KWin zkde_screencast → GStreamer H.264 MP4 (NVENC or openh264); run again to stop; file URI to clipboard.

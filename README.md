@@ -134,6 +134,8 @@ capture_on_release = true
 
 loupe reads it on every capture, so you don't need to restart anything after editing it.
 
+The last colour, size and text style you picked are remembered in `~/.local/state/loupe/style`.
+
 ## The daemon
 
 `loupe.service` keeps the graphics stack warm, which removes about 80 ms of GPU-driver start-up

@@ -81,6 +81,37 @@ impl Style {
         if self.mono { FontId::monospace(px) } else { FontId::proportional(px) }
     }
 
+    /// `r g b size mono label`, as kept in the state file.
+    fn to_line(self) -> String {
+        let [r, g, b, _] = self.color.to_array();
+        format!("{r} {g} {b} {} {} {}\n", self.size, self.mono as u8, self.label as u8)
+    }
+
+    fn from_line(l: &str) -> Option<Style> {
+        let v: Vec<u8> = l.split_whitespace().map(|x| x.parse().ok()).collect::<Option<_>>()?;
+        let [r, g, b, size, mono, label] = v[..] else { return None };
+        (size < 3 && mono < 2 && label < 2).then(|| Style { color: Color32::from_rgb(r, g, b), size, mono: mono == 1, label: label == 1 })
+    }
+
+    /// `$XDG_STATE_HOME/loupe/style` (or ~/.local/state/...): the last style, so the next capture starts with it.
+    fn path() -> Option<std::path::PathBuf> {
+        let dir = std::env::var("XDG_STATE_HOME").ok().filter(|d| d.starts_with('/'));
+        let dir = dir.or_else(|| Some(format!("{}/.local/state", std::env::var("HOME").ok()?)))?;
+        Some(std::path::Path::new(&dir).join("loupe/style"))
+    }
+
+    fn load() -> Style {
+        Style::path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|l| Style::from_line(&l)).unwrap_or_default()
+    }
+
+    fn save(self) {
+        let Some(p) = Style::path() else { return };
+        let written = std::fs::create_dir_all(p.parent().unwrap()).and_then(|_| std::fs::write(&p, self.to_line()));
+        if let Err(e) = written {
+            eprintln!("loupe: saving style to {}: {e}", p.display());
+        }
+    }
+
     /// Keys 1-8 pick a colour, [ and ] change the size.
     fn apply_keys(&mut self, pressed: impl Fn(Key) -> bool) {
         let digits = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8];
@@ -136,7 +167,8 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool) -> Result<Op
     let (mut finishing, mut result, mut placed, mut action) = (false, None::<Crop>, Rect::NOTHING, Action::Save);
     let mut typing: Option<(Pos2, String)> = None; // text mark being typed; owns the keyboard
     let mut grab: Option<([bool; 4], Rect, Pos2)> = None; // selection edges being dragged, start rect, start pos
-    let (mut style, mut styling) = (Style::default(), false); // styling: the style panel is open
+    let saved = Style::load();
+    let (mut style, mut styling) = (saved, false); // styling: the style panel is open
     let mut wheel = 0f32; // touchpad scroll not yet worth a whole size step
 
     let pixels = gfx.run(
@@ -390,6 +422,9 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool) -> Result<Op
             Step::Continue
         },
     )?;
+    if style != saved {
+        style.save();
+    }
     Ok(result.map(|crop| Selection {
         crop,
         at: placed,
@@ -540,6 +575,16 @@ pub fn to_pixels(a: Pos2, b: Pos2, scale: f32, [w, h]: [u32; 2]) -> Option<Crop>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn style_round_trips_through_its_state_line() {
+        let s = Style { color: Color32::from_rgb(1, 2, 3), size: 2, mono: true, label: false };
+        assert_eq!(Style::from_line(&s.to_line()), Some(s));
+        assert_eq!(Style::from_line(&Style::default().to_line()), Some(Style::default()));
+        for bad in ["", "1 2 3 4 5", "1 2 3 3 0 0", "1 2 3 1 2 0", "300 0 0 1 0 0", "1 2 3 1 0 0 9", "a b c d e f"] {
+            assert_eq!(Style::from_line(bad), None, "{bad:?}");
+        }
+    }
 
     #[test]
     fn wheel_counts_notches_and_accumulates_touchpad_pixels() {
