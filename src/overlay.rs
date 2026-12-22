@@ -98,6 +98,18 @@ impl Style {
     }
 }
 
+/// Whole wheel notches in this frame's scroll events (up = +1); touchpad pixels add up in `acc`.
+fn wheel_steps(events: &[egui::Event], acc: &mut f32) -> i32 {
+    for e in events {
+        if let egui::Event::MouseWheel { unit, delta, .. } = e {
+            *acc += if *unit == egui::MouseWheelUnit::Point { delta.y / 50. } else { delta.y };
+        }
+    }
+    let n = acc.trunc();
+    *acc -= n;
+    n as i32
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Tool {
     Arrow,
@@ -125,6 +137,7 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool) -> Result<Op
     let mut typing: Option<(Pos2, String)> = None; // text mark being typed; owns the keyboard
     let mut grab: Option<([bool; 4], Rect, Pos2)> = None; // selection edges being dragged, start rect, start pos
     let (mut style, mut styling) = (Style::default(), false); // styling: the style panel is open
+    let mut wheel = 0f32; // touchpad scroll not yet worth a whole size step
 
     let pixels = gfx.run(
         layer::Size::Px(size),
@@ -215,6 +228,8 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool) -> Result<Op
                 if !ctrl {
                     style.apply_keys(key);
                 }
+                let steps = ui.input(|i| wheel_steps(&i.events, &mut wheel));
+                style.size = (style.size as i32 + steps).clamp(0, 2) as u8;
                 undo = ctrl && key(Key::Z);
                 redact = !ctrl && key(Key::R);
                 done = (key(Key::Enter) || (ctrl && key(Key::C))).then_some(Action::Save);
@@ -525,6 +540,19 @@ pub fn to_pixels(a: Pos2, b: Pos2, scale: f32, [w, h]: [u32; 2]) -> Option<Crop>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_counts_notches_and_accumulates_touchpad_pixels() {
+        let ev = |unit, y: f32| egui::Event::MouseWheel {
+            unit, delta: vec2(0., y), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: Default::default(),
+        };
+        let mut acc = 0.;
+        assert_eq!(wheel_steps(&[ev(egui::MouseWheelUnit::Line, 1.), ev(egui::MouseWheelUnit::Line, 1.)], &mut acc), 2);
+        assert_eq!(wheel_steps(&[ev(egui::MouseWheelUnit::Line, -1.)], &mut acc), -1);
+        assert_eq!(wheel_steps(&[ev(egui::MouseWheelUnit::Point, 30.)], &mut acc), 0);
+        assert_eq!(wheel_steps(&[ev(egui::MouseWheelUnit::Point, 30.)], &mut acc), 1);
+        assert_eq!(wheel_steps(&[], &mut acc), 0);
+    }
 
     #[test]
     fn style_keys_pick_colour_and_size() {

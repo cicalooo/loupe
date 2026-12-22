@@ -25,7 +25,7 @@ use smithay_client_toolkit::{
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
-        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
+        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers, RepeatInfo},
         pointer::{cursor_shape::CursorShapeManager, PointerEvent, PointerEventKind, PointerHandler},
         Capability, SeatHandler, SeatState,
     },
@@ -116,6 +116,8 @@ impl Gfx {
             events: Vec::new(),
             mods: egui::Modifiers::NONE,
             closed: false,
+            repeat: Some((600, 25)), // until the compositor sends its own repeat_info
+            held: None,
         };
 
         let egl = egl::Instance::new(egl::Static);
@@ -186,7 +188,7 @@ impl Gfx {
         let wl_surface = layer.wl_surface().clone();
 
         let st = &mut self.st;
-        (st.layer, st.logical, st.closed, st.enter_serial, st.shape) = (Some(layer), None, false, None, Shape::Crosshair);
+        (st.layer, st.logical, st.closed, st.enter_serial, st.shape, st.held) = (Some(layer), None, false, None, Shape::Crosshair, None);
         st.events.clear();
         let result = (|| {
             while st.logical.is_none() {
@@ -218,8 +220,10 @@ impl Gfx {
             let mut input_rect = None;
             while matches!(step, Step::Continue) && !st.closed {
                 if !repaint {
-                    let timeout = deadline.map(|d| d.saturating_duration_since(std::time::Instant::now()));
+                    let wake = deadline.into_iter().chain(st.held.as_ref().map(|h| h.1)).min();
+                    let timeout = wake.map(|d| d.saturating_duration_since(std::time::Instant::now()));
                     dispatch_until(&mut self.queue, st, timeout, self.watch)?;
+                    st.fire_repeat(std::time::Instant::now());
                     repaint = !st.events.is_empty() || deadline.is_some_and(|d| std::time::Instant::now() >= d);
                     if !repaint {
                         continue;
@@ -337,6 +341,8 @@ struct State {
     events: Vec<Event>,
     mods: egui::Modifiers,
     closed: bool,
+    repeat: Option<(u32, u32)>, // key repeat delay ms, rate per second; None = disabled
+    held: Option<(KeyEvent, std::time::Instant)>, // the key to repeat and when it next fires
 }
 
 impl LayerShellHandler for State {
@@ -373,7 +379,19 @@ impl PointerHandler for State {
                     let pressed = matches!(e.kind, PointerEventKind::Press { .. });
                     self.events.push(Event::PointerButton { pos, button, pressed, modifiers: self.mods });
                 }
-                PointerEventKind::Axis { .. } => {} // shortcut: no scroll yet; map to Event::MouseWheel when markup needs it
+                PointerEventKind::Axis { vertical: v, .. } => {
+                    // Wheels report notches (value120, or discrete on old compositors); touchpads only pixels.
+                    let (unit, d) = match (v.value120, v.discrete) {
+                        (0, 0) => (egui::MouseWheelUnit::Point, v.absolute as f32),
+                        (0, n) => (egui::MouseWheelUnit::Line, n as f32),
+                        (n, _) => (egui::MouseWheelUnit::Line, n as f32 / 120.),
+                    };
+                    if d != 0. {
+                        // Wayland: positive is down; egui: positive is up.
+                        let (phase, source, modifiers) = (egui::TouchPhase::Move, egui::MouseWheelSource::Unknown, self.mods);
+                        self.events.push(Event::MouseWheel { unit, delta: vec2(0., -d), phase, source, modifiers });
+                    }
+                }
             }
         }
     }
@@ -400,7 +418,17 @@ impl State {
         }
     }
 
-    fn key(&mut self, event: &KeyEvent, pressed: bool) {
+    /// Re-sends the held key while its repeat time has passed (sctk repeats only with calloop).
+    fn fire_repeat(&mut self, now: std::time::Instant) {
+        let (Some((_, rate)), Some((e, mut next))) = (self.repeat, self.held.take()) else { return };
+        while next <= now {
+            self.key(&e, true, true);
+            next += std::time::Duration::from_secs(1) / rate.max(1);
+        }
+        self.held = Some((e, next));
+    }
+
+    fn key(&mut self, event: &KeyEvent, pressed: bool, repeat: bool) {
         let key = match event.keysym {
             Keysym::Escape => Some(egui::Key::Escape),
             Keysym::Return | Keysym::KP_Enter => Some(egui::Key::Enter),
@@ -409,7 +437,7 @@ impl State {
             k => k.key_char().and_then(|c| egui::Key::from_name(&c.to_ascii_uppercase().to_string())),
         };
         if let Some(key) = key {
-            self.events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: self.mods });
+            self.events.push(Event::Key { key, physical_key: None, pressed, repeat, modifiers: self.mods });
         }
         if let Some(t) = event.utf8.as_ref().filter(|t| pressed && !t.chars().any(char::is_control)) {
             self.events.push(Event::Text(t.clone()));
@@ -419,13 +447,27 @@ impl State {
 
 impl KeyboardHandler for State {
     fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
-    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {}
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
+        self.held = None;
+    }
     fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, e: KeyEvent) {
-        self.key(&e, true);
+        self.key(&e, true, false);
+        if let Some((delay, _)) = self.repeat.filter(|_| !e.keysym.is_modifier_key()) {
+            self.held = Some((e, std::time::Instant::now() + std::time::Duration::from_millis(delay.into())));
+        }
     }
     fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
     fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, e: KeyEvent) {
-        self.key(&e, false);
+        if self.held.as_ref().is_some_and(|(h, _)| h.raw_code == e.raw_code) {
+            self.held = None;
+        }
+        self.key(&e, false, false);
+    }
+    fn update_repeat_info(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, info: RepeatInfo) {
+        self.repeat = match info {
+            RepeatInfo::Repeat { rate, delay } => Some((delay, rate.get())),
+            RepeatInfo::Disable => None,
+        };
     }
     fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, m: Modifiers, _: RawModifiers, _: u32) {
         self.mods = egui::Modifiers { alt: m.alt, ctrl: m.ctrl, shift: m.shift, mac_cmd: false, command: m.ctrl };

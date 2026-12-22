@@ -5,7 +5,7 @@
       surface scoped `utility`: the only type KWin 6.8 scale/fade/glide/fadingpopups/slidingpopups all skip (`notification` still slid in).
 - [ ] Active screen only; no cross-monitor drag (CaptureWorkspace + one layer surface per output).
 - [x] OCR languages: `loupe ocr eng+deu` (default eng); install `tesseract-data-<lang>`.
-- [ ] Overlay input: no scroll or key repeat mapped (`src/layer.rs`).
+- [x] Overlay input: scroll wheel changes mark size; held keys repeat at the compositor rate (text tool, Backspace, Ctrl+Z).
 
 - [x] Overlay lag: `loupe daemon` (systemd user unit) keeps Wayland+EGL warm; hotkey to first frame ~55 ms (was 110-165 ms + launch).
 
