@@ -282,6 +282,15 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool, pick: bool) 
             if pressed {
                 commit(&mut typing, &mut marks, style); // clicking anywhere ends the text being typed
             }
+            if typing.is_none() && grab.is_none() {
+                // Arrows move the selection one pixel; Shift+arrows move its right/bottom edge.
+                for (k, d) in [(Key::ArrowLeft, vec2(-1., 0.)), (Key::ArrowRight, vec2(1., 0.)), (Key::ArrowUp, vec2(0., -1.)), (Key::ArrowDown, vec2(0., 1.))] {
+                    if key(k) {
+                        s = nudge(s, d / scale, shift, screen);
+                        sel = Some(s);
+                    }
+                }
+            }
 
             // Resize by edges/corners, Shift+drag to move. Marks stay put: they belong to the screen content.
             let hover = now.filter(|q| !toolbar.contains(*q)).and_then(|q| if shift && s.contains(q) { Some([true; 4]) } else { grip(s, q) });
@@ -579,6 +588,14 @@ pub fn outside(screen: Rect, s: Rect) -> [Rect; 4] {
 
 /// Maps a selection in logical points (relative to the image's top-left) to a clamped pixel crop.
 /// `scale` is image pixels per point, so fractional scaling and native-resolution captures line up.
+/// `s` moved by `d`, or with Shift its right/bottom edge moved; unchanged if that would leave the
+/// screen or shrink it under 2 pixels (`d` is one pixel).
+fn nudge(s: Rect, d: Vec2, resize: bool, screen: Rect) -> Rect {
+    let r = if resize { Rect::from_min_max(s.min, s.max + d) } else { s.translate(d) };
+    let min = 2. * d.abs().max_elem();
+    if screen.contains_rect(r) && r.width() >= min && r.height() >= min { r } else { s }
+}
+
 /// The image pixel under a point `v` from the screen's top-left.
 fn pixel_at(v: Vec2, scale: f32, [w, h]: [u32; 2]) -> (u32, u32) {
     let px = |v: f32, max: u32| ((v * scale).floor().max(0.) as u32).min(max - 1);
@@ -627,6 +644,19 @@ pub fn to_pixels(a: Pos2, b: Pos2, scale: f32, [w, h]: [u32; 2]) -> Option<Crop>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arrows_nudge_inside_the_screen() {
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(100., 100.));
+        let s = Rect::from_min_size(pos2(10., 10.), vec2(20., 20.));
+        assert_eq!(nudge(s, vec2(1., 0.), false, screen), s.translate(vec2(1., 0.)));
+        assert_eq!(nudge(s, vec2(0., 1.), true, screen), Rect::from_min_size(pos2(10., 10.), vec2(20., 21.)));
+        let edge = Rect::from_min_size(pos2(0., 0.), vec2(20., 20.));
+        assert_eq!(nudge(edge, vec2(-1., 0.), false, screen), edge); // would leave the screen
+        let thin = Rect::from_min_size(pos2(10., 10.), vec2(2., 20.));
+        assert_eq!(nudge(thin, vec2(-1., 0.), true, screen), thin); // would drop under 2 px
+        assert_eq!(nudge(s, vec2(0.5, 0.), false, screen), s.translate(vec2(0.5, 0.))); // scale 2: half a point
+    }
 
     #[test]
     fn pixel_under_cursor_is_floored_and_clamped() {

@@ -434,6 +434,10 @@ impl State {
             Keysym::Return | Keysym::KP_Enter => Some(egui::Key::Enter),
             Keysym::BackSpace => Some(egui::Key::Backspace),
             Keysym::Delete => Some(egui::Key::Delete),
+            Keysym::Left => Some(egui::Key::ArrowLeft),
+            Keysym::Right => Some(egui::Key::ArrowRight),
+            Keysym::Up => Some(egui::Key::ArrowUp),
+            Keysym::Down => Some(egui::Key::ArrowDown),
             k => k.key_char().and_then(|c| egui::Key::from_name(&c.to_ascii_uppercase().to_string())),
         };
         if let Some(key) = key {

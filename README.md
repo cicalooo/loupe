@@ -102,7 +102,8 @@ loupe full           active screen → file + clipboard, no UI
 ### The region toolbar
 
 After you drag a selection, it stays on screen with a toolbar. Drag its edges or corners to resize
-it, and Shift+drag to move it.
+it, and Shift+drag to move it. The arrow keys move it one pixel at a time, and Shift+arrows move its
+right or bottom edge.
 
 | Icon | Action | Key |
 |---|---|---|
