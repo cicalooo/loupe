@@ -12,7 +12,7 @@ clipboard takes about 60 ms, against about 580 ms for Spectacle. `make bench` me
 ## Features
 
 - **Region capture.** The screen freezes and dims at once, with no compositor animation. Drag a region, then copy and save it with Enter or Ctrl+C.
-- **Magnifier and colour picker.** A zoomed pixel grid follows the cursor while you select, so edges land exactly. Press C to copy the colour under the cursor as `#rrggbb`.
+- **Magnifier and colour picker.** Press M while selecting to toggle a zoomed pixel grid at the cursor, so edges land exactly (it starts on for `loupe color`). Press C to copy the colour under the cursor as `#rrggbb`.
 - **Markup:** arrows, lines, boxes, ellipses, pen, highlighter, numbered steps, pixelation and text. Marks can be moved, restyled and deleted, with full undo and redo. Each mark has its own colour, size and text style.
 - **Auto-redact.** One click pixelates email addresses, IP addresses, API keys and tokens that OCR finds in the selection.
 - **Copy text (OCR).** Runs Tesseract on the region and puts the text on the clipboard. It handles light-on-dark terminal text.
@@ -110,7 +110,7 @@ or hover a tooltip first: `loupe region --delay 3`.
 
 After you drag a selection, it stays on screen with a toolbar. Drag its edges or corners to resize
 it, and Shift+drag to move it. The arrow keys move it one pixel at a time, and Shift+arrows move its
-right or bottom edge.
+right or bottom edge. Hovering a button shows its name and shortcut in a strip next to the toolbar.
 
 | Icon | Action | Key |
 |---|---|---|

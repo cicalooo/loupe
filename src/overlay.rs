@@ -1,7 +1,7 @@
 //! Fullscreen freeze-frame. Drag to select; then a toolbar offers markup (arrows, boxes, numbered
 //! steps, pixelation, text, auto-redact), pin and record. Enter/Ctrl+C copies and saves, Esc cancels.
 //! With `instant`, releasing the drag confirms straight away (capture_on_release, pin/record/ocr modes).
-//! Before the drag a magnifier follows the cursor; C (or a click with `pick`) copies the colour under it.
+//! Before the drag, M toggles a magnifier at the cursor; C (or a click with `pick`) copies the colour under it.
 use crate::icons::{self, Icon};
 use crate::layer::{self, Step};
 use crate::markup::{self, Crop};
@@ -312,6 +312,7 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool, pick: bool) 
     let saved = Style::load();
     let (mut style, mut styling) = (saved, false); // styling: the style panel is open
     let mut wheel = 0f32; // touchpad scroll not yet worth a whole size step
+    let mut zoom = pick; // magnifier: off by default (M toggles), on for the colour picker
 
     let pixels = gfx.run(
         layer::Size::Px(size),
@@ -366,7 +367,8 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool, pick: bool) 
                     }
                     None => _ = p.rect_filled(screen, 0., dim),
                 }
-                if let (Some(q), Some(at)) = (now, under) {
+                zoom ^= key(Key::M);
+                if let (true, Some(q), Some(at)) = (zoom, now, under) {
                     magnifier(&p, tex, img, screen, q, at);
                 }
                 if released {
@@ -610,6 +612,9 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool, pick: bool) 
                 let at = if below.y + 110. < screen.bottom() { below } else { toolbar.left_top() - vec2(0., 114.) };
                 toolbar = toolbar.union(style_panel(ui.ctx(), at.max(screen.min), &mut style));
             }
+            // Label strip for the hovered button, on the side away from the selection.
+            let up = toolbar.top() < s.top() || toolbar.bottom() + 34. > screen.bottom();
+            toolbar = toolbar.union(icons::dock(ui.ctx(), toolbar, up));
 
             if redact {
                 // Blocks the UI for the OCR pass (a few hundred ms); fine for a one-shot action.

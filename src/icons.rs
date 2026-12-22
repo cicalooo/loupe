@@ -35,7 +35,8 @@ const RED: Color32 = Color32::from_rgb(230, 40, 40);
 
 /// A square icon button with a tooltip.
 pub fn button(ui: &mut Ui, icon: Icon, selected: bool, enabled: bool, hint: &str) -> Response {
-    let r = ui.add_enabled(enabled, egui::Button::new("").selected(selected).min_size(vec2(30., 30.))).on_hover_text(hint);
+    let r = ui.add_enabled(enabled, egui::Button::new("").selected(selected).min_size(vec2(30., 30.)));
+    remember(ui, &r, hint);
     let color = if !enabled {
         ui.visuals().weak_text_color()
     } else if selected {
@@ -49,9 +50,34 @@ pub fn button(ui: &mut Ui, icon: Icon, selected: bool, enabled: bool, hint: &str
 
 /// A round colour swatch button; `selected` adds a ring.
 pub fn swatch(ui: &mut Ui, color: Color32, selected: bool, hint: &str) -> Response {
-    let r = ui.add(egui::Button::new("").selected(selected).min_size(vec2(24., 24.))).on_hover_text(hint);
+    let r = ui.add(egui::Button::new("").selected(selected).min_size(vec2(24., 24.)));
+    remember(ui, &r, hint);
     ui.painter().circle(r.rect.center(), 7., color, Stroke::new(1., contrast(color).gamma_multiply(0.6)));
     r
+}
+
+fn hint_id() -> egui::Id {
+    egui::Id::unique("loupe-hint")
+}
+
+/// Notes the hovered button's label for `dock` (instead of a delayed tooltip).
+fn remember(ui: &Ui, r: &Response, hint: &str) {
+    if r.hovered() {
+        ui.ctx().data_mut(|d| d.insert_temp(hint_id(), hint.to_owned()));
+    }
+}
+
+/// The label of the button hovered this frame, shown in a strip under `bar` (over it if `up`). Returns its rect.
+pub fn dock(ctx: &egui::Context, bar: Rect, up: bool) -> Rect {
+    let Some(hint) = ctx.data_mut(|d| d.remove_temp::<String>(hint_id())) else { return Rect::NOTHING };
+    let at = if up { bar.left_top() - vec2(0., 30.) } else { bar.left_bottom() + vec2(0., 4.) };
+    egui::Area::new(egui::Id::unique("loupe-dock"))
+        .fixed_pos(at)
+        .order(egui::Order::Foreground)
+        .interactable(false)
+        .show(ctx, |ui| egui::Frame::popup(ui.style()).inner_margin(vec2(8., 4.)).show(ui, |ui| ui.label(hint)))
+        .response
+        .rect
 }
 
 /// Black or white, whichever reads better on `c`.
