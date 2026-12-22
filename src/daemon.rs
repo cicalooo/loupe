@@ -19,8 +19,7 @@ type Res<T> = Result<T, Box<dyn std::error::Error>>;
 type Picked = Option<(RgbaImage, Rect, Action)>;
 
 fn socket() -> PathBuf {
-    let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
-    PathBuf::from(dir).join("loupe.sock")
+    crate::runtime_file("loupe.sock")
 }
 
 pub fn serve() -> Res<()> {

@@ -21,8 +21,7 @@ type Res<T> = Result<T, Box<dyn std::error::Error>>;
 const POINTER_EMBEDDED: u32 = 2; // draw the cursor into the clip: repro videos need it
 
 fn pidfile() -> PathBuf {
-    let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
-    Path::new(&dir).join("loupe-record.pid")
+    crate::runtime_file("loupe-record.pid")
 }
 
 /// If a recording is running, ask it to finish (SIGINT makes `gst-launch -e` write the MP4 index).

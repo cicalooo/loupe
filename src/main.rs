@@ -17,12 +17,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: loupe [region|annotate|ocr [LANGS]|pin|record|color|qr|full|daemon]\n  LANGS: tesseract languages, e.g. eng+deu (default: tesseract's, eng)";
+const USAGE: &str = "usage: loupe [region|annotate|ocr [LANGS]|pin|record|color|qr|last|full|daemon]\n  LANGS: tesseract languages, e.g. eng+deu (default: tesseract's, eng)";
 
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "region".into());
     let langs = std::env::args().nth(2);
-    let valid_mode = matches!(mode.as_str(), "region" | "annotate" | "ocr" | "pin" | "record" | "color" | "qr" | "full" | "daemon");
+    let valid_mode = matches!(mode.as_str(), "region" | "annotate" | "ocr" | "pin" | "record" | "color" | "qr" | "last" | "full" | "daemon");
     if !valid_mode || langs.as_deref().is_some_and(|l| mode != "ocr" || !valid_langs(l)) || std::env::args().nth(3).is_some() {
         eprintln!("{USAGE}");
         std::process::exit(2);
@@ -48,6 +48,11 @@ fn run(mode: &str, langs: Option<&str>) -> Res<()> {
     let spotlight = (mode == "record").then(record::prepare); // warm its graphics during selection
     let (img, at, action) = if mode == "full" {
         (capture_rgba()?, None, Action::Save)
+    } else if mode == "last" {
+        let img = capture_rgba()?;
+        let saved = std::fs::read_to_string(runtime_file("loupe-last")).unwrap_or_default();
+        let (x, y, w, h) = parse_crop(&saved, img.dimensions()).ok_or("no previous region (select one first)")?;
+        (image::imageops::crop_imm(&img, x, y, w, h).to_image(), None, Action::Save)
     } else {
         // The daemon (if running) has graphics warm; otherwise pay the startup here.
         let picked = match daemon::request(mode)? {
@@ -154,16 +159,36 @@ pub fn select(gfx: &mut layer::Gfx, mode: &str) -> Res<Option<(RgbaImage, egui::
     let Some(sel) = overlay::select(gfx, &img, instant, mode == "color")? else {
         return Ok(None);
     };
+    let (x, y, w, h) = sel.crop;
+    if action_keeps_region(sel.action) {
+        let _ = std::fs::write(runtime_file("loupe-last"), format!("{x} {y} {w} {h}\n")); // for `loupe last`
+    }
     let action = if sel.action == Action::Color { Action::Color } else { fixed.unwrap_or(sel.action) }; // C works in every mode
     for r in sel.pixelate {
         markup::pixelate(&mut img, r);
     }
-    let (x, y, w, h) = sel.crop;
     let mut img = image::imageops::crop_imm(&img, x, y, w, h).to_image();
     if let Some(layer) = sel.marks {
         markup::blend_premul(&mut img, &layer);
     }
     Ok(Some((img, sel.at, action)))
+}
+
+fn action_keeps_region(a: Action) -> bool {
+    a != Action::Color // a 1×1 colour pick is no region to repeat
+}
+
+/// `x y w h` from the last-region file, if it still fits a `size` screen.
+fn parse_crop(s: &str, (sw, sh): (u32, u32)) -> Option<markup::Crop> {
+    let v: Vec<u32> = s.split_whitespace().map(|x| x.parse().ok()).collect::<Option<_>>()?;
+    let [x, y, w, h] = v[..] else { return None };
+    (w > 0 && h > 0 && x.checked_add(w)? <= sw && y.checked_add(h)? <= sh).then_some((x, y, w, h))
+}
+
+/// A file in `$XDG_RUNTIME_DIR` (per-user, cleared at logout), or /tmp without one.
+pub fn runtime_file(name: &str) -> std::path::PathBuf {
+    let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+    std::path::Path::new(&dir).join(name)
 }
 
 /// `$XDG_CONFIG_HOME/loupe/loupe.conf` (or ~/.config/...), empty if missing. Read per selection, so
@@ -256,6 +281,16 @@ mod tests {
         assert_eq!(pics(None), std::path::Path::new("/h/Pictures"));
         assert_eq!(pics(Some("XDG_PICTURES_DIR=\"rel\"")), std::path::Path::new("/h/Pictures"));
         assert_eq!(user_dir("/h", Some(f), "VIDEOS", "Videos"), std::path::Path::new("/h/Videos"));
+    }
+
+    #[test]
+    fn last_region_must_fit_the_screen() {
+        assert_eq!(parse_crop("10 20 30 40\n", (100, 100)), Some((10, 20, 30, 40)));
+        assert_eq!(parse_crop("70 0 30 100", (100, 100)), Some((70, 0, 30, 100)));
+        for bad in ["", "1 2 3", "71 0 30 10", "0 0 0 5", "a b c d", "1 2 3 4 5", "4294967295 0 2 2"] {
+            assert_eq!(parse_crop(bad, (100, 100)), None, "{bad:?}");
+        }
+        assert!(!action_keeps_region(Action::Color) && action_keeps_region(Action::Save));
     }
 
     #[test]
