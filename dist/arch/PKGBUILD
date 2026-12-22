@@ -1,0 +1,55 @@
+# Maintainer: cicalooo
+# Named loupe-screenshot because extra/loupe is GNOME's image viewer; both install /usr/bin/loupe.
+pkgname=loupe-screenshot-git
+_name=loupe
+pkgver=r0
+pkgrel=1
+pkgdesc='Fast region screenshots, markup, OCR, pin and recording for KDE Plasma on Wayland'
+arch=('x86_64')
+url='https://github.com/cicalooo/loupe'
+license=('GPL-3.0-only')
+depends=('kwin' 'wayland' 'libglvnd' 'libxkbcommon' 'wl-clipboard' 'libnotify')
+makedepends=('cargo' 'git')
+optdepends=(
+  'tesseract: copy text (OCR) and auto-redact'
+  'tesseract-data-eng: English OCR'
+  'gstreamer: recording'
+  'gst-plugins-base: recording'
+  'gst-plugins-good: recording (MP4)'
+  'gst-plugins-bad: recording (NVENC, openh264)'
+  'gst-plugin-pipewire: recording'
+  'ffmpeg: GIF export'
+)
+provides=("$_name")
+conflicts=("$_name")
+source=("$_name::git+$url.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$_name"
+  printf 'r%s.%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd "$_name"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$_name"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+check() {
+  cd "$_name"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo test --frozen
+}
+
+package() {
+  cd "$_name"
+  make PREFIX=/usr DESTDIR="$pkgdir" files
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
