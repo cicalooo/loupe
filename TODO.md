@@ -28,3 +28,4 @@
 - [x] Recording options in loupe.conf: `record_fps`, `record_cursor`, `record_max_seconds`, `record_audio = system|mic|both` (pulsesrc → Opus in the MP4).
 - [x] Text bold (faux: drawn twice, the bundled fonts have no bold face) and italic (egui skew).
 - [x] Tools: line, ellipse, pen, highlighter; Move tool (drag, restyle via panel, Delete); undo/redo over every change (snapshots).
+- [x] Recording pause/resume: each pause ends an MP4 segment on the same KWin stream; Stop joins them (ffmpeg concat, lossless). `loupe record` again now signals the recording loupe (SIGINT handler), not gst-launch.

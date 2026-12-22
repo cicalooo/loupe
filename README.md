@@ -18,7 +18,7 @@ clipboard takes about 60 ms, against about 580 ms for Spectacle. `make bench` me
 - **Copy text (OCR).** Runs Tesseract on the region and puts the text on the clipboard. It handles light-on-dark terminal text.
 - **QR codes and barcodes.** Decodes every code in the region and puts the text on the clipboard.
 - **Pin.** Floats the region above your windows as a reference. Drag it to move, Ctrl+C copies it, and Esc or right-click closes it.
-- **Record.** Records the region to MP4 or GIF, using NVENC when available. The rest of the screen stays dimmed and a small toolbar shows a clock with Stop, GIF and Cancel buttons. None of this appears in the video.
+- **Record.** Records the region to MP4 or GIF, using NVENC when available, optionally with system or microphone audio. The rest of the screen stays dimmed and a small toolbar shows a clock with Pause, Stop, GIF and Cancel buttons. None of this appears in the video.
 - **Clipboard.** Images, text and recordings land on the clipboard as soon as they're done. Files are saved under your XDG Pictures and Videos folders.
 
 ## Requirements
@@ -132,8 +132,9 @@ discards it.
 ### Recording
 
 While recording, everything outside the region stays dimmed behind a red frame. A toolbar outside
-the region shows the elapsed time and three buttons:
+the region shows the recorded time and four buttons:
 
+- **Pause** / **Resume**: the clip skips the paused stretch. Joining the parts needs `ffmpeg`.
 - **Stop** saves an MP4.
 - **GIF** saves a GIF instead.
 - **Cancel** discards the clip.
