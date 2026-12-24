@@ -3,6 +3,13 @@
 # Usage: dist/bench.sh [RUNS]  (default 5). Note: `loupe full` also puts each shot on the clipboard.
 set -eu
 runs=${1:-5}
+case "$runs" in
+  ''|*[!0-9]*) echo "usage: $0 [RUNS]" >&2; exit 2 ;;
+esac
+if [ "$runs" -le 0 ]; then
+  echo "usage: $0 [RUNS] (must be >= 1)" >&2
+  exit 2
+fi
 bin=$(command -v loupe || echo "$HOME/.local/bin/loupe")
 tmp=$(mktemp -d)
 trap 'rm -f "$tmp"/*.png; rmdir "$tmp"' EXIT
@@ -21,7 +28,7 @@ time_runs() { # name, command...
   printf '%-10s mean %5d ms   best %5d ms   (%d runs)\n' "$name" $((total / runs)) "$best" "$runs"
 }
 
-loupe_full() { f=$("$bin" full) && rm -f "$f"; } # loupe saves to Pictures/Screenshots; drop the test shot
+loupe_full() { f=$("$bin" full); [ -n "$f" ] && rm -f "$f"; } # loupe saves to Pictures/Screenshots; drop the test shot
 time_runs loupe loupe_full
 
 if command -v spectacle >/dev/null; then

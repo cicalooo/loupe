@@ -13,13 +13,13 @@ clipboard takes about 60 ms, against about 580 ms for Spectacle. `make bench` me
 
 - **Region capture.** The screen freezes and dims at once, with no compositor animation. Drag a region, then copy and save it with Enter or Ctrl+C.
 - **Magnifier and colour picker.** Press M while selecting to toggle a zoomed pixel grid at the cursor, so edges land exactly (it starts on for `loupe color`). Press C to copy the colour under the cursor as `#rrggbb`.
-- **Markup:** arrows, lines, boxes, ellipses, pen, highlighter, numbered steps, pixelation and text. Marks can be moved, restyled and deleted, with full undo and redo. Each mark has its own colour, size and text style.
-- **Auto-redact.** One click pixelates email addresses, IP addresses, API keys and tokens that OCR finds in the selection.
+- **Markup:** arrows, lines, boxes, ellipses, pen, highlighter, numbered steps, pixelate/blackout redaction and text. Hold Shift while drawing for 45° lines/arrows or 1:1 shapes. Marks can be moved, restyled and deleted, with full undo and redo. Each mark has its own colour, size, text and redaction style.
+- **Auto-redact.** One click pixelates (or blacks out) email addresses, IP addresses, URL credentials, API keys and tokens that OCR finds in the selection.
 - **Copy text (OCR).** Runs Tesseract on the region and puts the text on the clipboard. It handles light-on-dark terminal text.
 - **QR codes and barcodes.** Decodes every code in the region and puts the text on the clipboard.
-- **Pin.** Floats the region above your windows as a reference. Drag it to move, Ctrl+C copies it, and Esc or right-click closes it.
-- **Record.** Records the region to MP4 or GIF, using NVENC when available, optionally with system or microphone audio. The rest of the screen stays dimmed and a small toolbar shows a clock with Pause, Stop, GIF and Cancel buttons. None of this appears in the video.
-- **Clipboard.** Images, text and recordings land on the clipboard as soon as they're done. Files are saved under your XDG Pictures and Videos folders.
+- **Pin.** Floats the region above your windows as a reference. Drag it to move, scroll to zoom, Ctrl+C copies it, S saves it, and Esc or right-click closes it.
+- **Record.** Records the region to MP4 or GIF, using NVENC or VA-API when available, optionally with system or microphone audio. The rest of the screen stays dimmed and a small toolbar shows a clock with Pause, Stop, GIF and Cancel buttons. None of this appears in the video.
+- **Clipboard.** Images, text and recordings land on the clipboard as soon as they're done. Files are saved under your XDG Pictures and Videos folders with readable local timestamps.
 
 ## Requirements
 
@@ -30,17 +30,17 @@ Runtime tools on Arch Linux:
 
 ```sh
 sudo pacman -S wl-clipboard tesseract tesseract-data-eng zbar libnotify \
-  gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugin-pipewire pipewire ffmpeg
+  gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugin-pipewire gst-plugin-va pipewire ffmpeg
 ```
 
 | Package | Needed for |
 |---|---|
-| `wl-clipboard` | Clipboard (required) |
+| `wl-clipboard` | Clipboard (`wl-copy`, and `wl-paste` for pasting into the text tool) |
 | `tesseract`, `tesseract-data-<lang>` | OCR and auto-redact |
 | `zbar` | Reading QR codes and barcodes |
-| GStreamer packages, `pipewire` | Recording. NVENC is used on NVIDIA; otherwise OpenH264. |
-| `ffmpeg` | GIF export |
-| `libnotify` | Save notifications |
+| GStreamer packages, `pipewire` | Recording. NVENC (NVIDIA) or VA-API (`gst-plugin-va`, AMD/Intel) is used when available; otherwise OpenH264. |
+| `ffmpeg` | GIF export and joining paused recording segments |
+| `libnotify` | Save and action notifications |
 
 ## Install
 
@@ -103,20 +103,23 @@ loupe last           the previous region again → file + clipboard, no UI (befo
 loupe full           active screen → file + clipboard, no UI
 ```
 
-Add `--delay SECONDS` (1–60) to any of them to wait before the screen freezes, so you can open a menu
-or hover a tooltip first: `loupe region --delay 3`.
+Add `--delay SECONDS` (1–60) to any capture mode to wait before the screen freezes, so you can open a menu
+or hover a tooltip first: `loupe region --delay 3`. Use `-o PATH` (or `-o -` for stdout on screenshot modes)
+to write to a specific path, `-h`/`--help` for usage, and `-V`/`--version` for the version.
 
 ### The region toolbar
 
-After you drag a selection, it stays on screen with a toolbar. Drag its edges or corners to resize
+After you drag a selection, it stays on screen with a toolbar and a live `W × H` pixel badge. Drag its edges or corners to resize
 it, and Shift+drag to move it. The arrow keys move it one pixel at a time, and Shift+arrows move its
-right or bottom edge. Hovering a button shows its name and shortcut in a strip next to the toolbar.
+right or bottom edge. Press M to toggle the magnifier while selecting or resizing. Hold Shift while drawing
+arrows/lines for 45° angles or boxes/ellipses/redactions for 1:1 squares and circles. Hovering a button shows
+its name and shortcut in a strip next to the toolbar.
 
 | Icon | Action | Key |
 |---|---|---|
-| Arrow, line, box, ellipse, pen, highlighter, numbered step, pixelate, text | Markup tools | A, L, B, E, D, H, N, P, T |
+| Arrow, line, box, ellipse, pen, highlighter, numbered step, redact/pixelate, text | Markup tools | A, L, B, E, D, H, N, P, T |
 | Move | Pick a mark to drag it, restyle it from the style panel, or delete it | V, then Delete |
-| Colour dot | Style panel: 8 colours, small/medium/large, text font (sans/mono), bold, italic and background (outline/filled label) | 1–8, `[` `]`, scroll wheel for size |
+| Colour dot | Style panel: 8 colours, small/medium/large, text font (sans/mono), bold, italic, background (outline/filled label), and redaction mode (pixelate/solid blackout) | 1–8, `[` `]`, scroll wheel for size |
 | Redact | Auto-redact sensitive text | R |
 | Undo, redo | Step back or forward through every change | Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y |
 | OCR | Copy the selection's text | |
@@ -126,8 +129,8 @@ right or bottom edge. Hovering a button shows its name and shortcut in a strip n
 | ✓ | Copy and save the PNG | Enter, Ctrl+C |
 | ✕ | Cancel | Esc |
 
-With the text tool, click to place text and type. Enter or a click elsewhere commits it, and Esc
-discards it.
+With the text tool, click to place text and type. Shift+Enter inserts a newline, Ctrl+V pastes from the clipboard,
+Enter or a click elsewhere commits it, and Esc discards it.
 
 ### Recording
 
@@ -147,8 +150,8 @@ file is copied to the clipboard so you can paste it into a chat or file manager.
 
 | What | Where |
 |---|---|
-| Screenshots | `$XDG_PICTURES_DIR/Screenshots/loupe-<timestamp>.png`, plus the clipboard |
-| Recordings | `$XDG_VIDEOS_DIR/Screencasts/loupe-<timestamp>.mp4` (or `.gif`), plus the clipboard as a file |
+| Screenshots | `$XDG_PICTURES_DIR/Screenshots/loupe-YYYY-MM-DD_HH-MM-SS.png`, plus the clipboard |
+| Recordings | `$XDG_VIDEOS_DIR/Screencasts/loupe-YYYY-MM-DD_HH-MM-SS.mp4` (or `.gif`), plus the clipboard as a file |
 | OCR text | Clipboard (and stdout) |
 
 ## Configuration
@@ -159,7 +162,7 @@ Optional file: `~/.config/loupe/loupe.conf`
 # Confirm the region as soon as the mouse is released, instead of showing the toolbar.
 capture_on_release = true
 
-# Show a notification after each screenshot, with Open and Show in folder buttons.
+# Show a notification after each screenshot, OCR, QR, colour pick, or error.
 # (Recordings always get one.)
 notify = true
 
@@ -172,6 +175,9 @@ format = webp
 # Only copy screenshots to the clipboard; don't save a file.
 copy_only = true
 
+# Default Tesseract language list for OCR and auto-redact (e.g. eng+deu).
+ocr_langs = eng+deu
+
 # Recording: constant frame rate (default: as the compositor delivers frames),
 # hide the cursor, stop on its own after N seconds, and add audio
 # (none, system = what you hear, mic, or both mixed; Opus in the MP4).
@@ -183,7 +189,7 @@ record_audio = system
 
 loupe reads it on every capture, so you don't need to restart anything after editing it.
 
-The last colour, size and text style you picked are remembered in `~/.local/state/loupe/style`.
+The last colour, size, text and redaction style you picked are remembered in `~/.local/state/loupe/style`.
 
 ## The daemon
 

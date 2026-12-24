@@ -32,6 +32,13 @@ pub fn mosaic(img: &RgbaImage, (x, y, w, h): Crop) -> (u32, u32, Vec<u8>) {
     (cols, rows, cells)
 }
 
+/// How a redacted rectangle is concealed on export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedactKind {
+    Pixelate,
+    Blackout,
+}
+
 /// Replaces `r` with its mosaic.
 #[cfg(test)]
 pub fn pixelate(img: &mut RgbaImage, r: Crop) {
@@ -40,13 +47,39 @@ pub fn pixelate(img: &mut RgbaImage, r: Crop) {
 
 /// Replaces every rect in `rects` with its mosaic, all sampled from `img` before any writes so
 /// overlapping regions match the preview instead of re-averaging earlier mosaics.
+#[cfg(test)]
 pub fn pixelate_all(img: &mut RgbaImage, rects: &[Crop]) {
-    let mosaics: Vec<_> = rects.iter().map(|&r| (r, mosaic(img, r))).collect();
-    for ((x, y, w, h), (cols, _, cells)) in mosaics {
-        for py in y..y + h {
-            for px in x..x + w {
-                let i = ((((py - y) / BLOCK) * cols + (px - x) / BLOCK) * 4) as usize;
-                img.put_pixel(px, py, image::Rgba([cells[i], cells[i + 1], cells[i + 2], cells[i + 3]]));
+    let items: Vec<_> = rects.iter().map(|&r| (r, RedactKind::Pixelate)).collect();
+    redact_all(img, &items);
+}
+
+/// Applies pixelation and solid blackout rects in order. All pixelation mosaics are sampled from
+/// `img` before any writes so overlapping mosaics match the preview.
+pub fn redact_all(img: &mut RgbaImage, items: &[(Crop, RedactKind)]) {
+    let prepared: Vec<_> = items
+        .iter()
+        .map(|&(r, kind)| {
+            let cells = (kind == RedactKind::Pixelate).then(|| mosaic(img, r));
+            (r, cells)
+        })
+        .collect();
+    for ((x, y, w, h), cells) in prepared {
+        match cells {
+            Some((cols, _, cells)) => {
+                for py in y..y + h {
+                    for px in x..x + w {
+                        let i = ((((py - y) / BLOCK) * cols + (px - x) / BLOCK) * 4) as usize;
+                        img.put_pixel(px, py, image::Rgba([cells[i], cells[i + 1], cells[i + 2], cells[i + 3]]));
+                    }
+                }
+            }
+            None => {
+                let black = image::Rgba([0, 0, 0, 255]);
+                for py in y..y + h {
+                    for px in x..x + w {
+                        img.put_pixel(px, py, black);
+                    }
+                }
             }
         }
     }
@@ -84,6 +117,25 @@ mod tests {
         let expected_second = mosaic(&orig, (6, 0, 12, 1)).2;
         pixelate_all(&mut img, &[(0, 0, 14, 1), (6, 0, 12, 1)]);
         assert_eq!(img.get_pixel(10, 0).0, [expected_second[0], expected_second[1], expected_second[2], expected_second[3]]);
+    }
+
+    #[test]
+    fn blackout_and_mixed_redact_ordering() {
+        let orig = RgbaImage::from_fn(20, 2, |x, _| image::Rgba([x as u8 * 10, 80, 160, 255]));
+        let mut img = orig.clone();
+        let expected = mosaic(&orig, (6, 0, 8, 1)).2;
+        // Blackout covers 0..10 first, then pixelate covers 6..14: mosaic still samples original pixels,
+        // and 0..6 stays pure opaque black.
+        redact_all(&mut img, &[((0, 0, 10, 1), RedactKind::Blackout), ((6, 0, 8, 1), RedactKind::Pixelate)]);
+        assert!((0..6).all(|x| img.get_pixel(x, 0).0 == [0, 0, 0, 255]));
+        assert!((6..14).all(|x| img.get_pixel(x, 0).0 == [expected[0], expected[1], expected[2], expected[3]]));
+        assert_eq!(img.get_pixel(14, 0).0, orig.get_pixel(14, 0).0);
+        assert_eq!(img.get_pixel(2, 1).0, orig.get_pixel(2, 1).0);
+
+        // Reverse order: blackout on top overwrites mosaic to pure black.
+        let mut img2 = orig;
+        redact_all(&mut img2, &[((0, 0, 10, 1), RedactKind::Pixelate), ((4, 0, 6, 1), RedactKind::Blackout)]);
+        assert!((4..10).all(|x| img2.get_pixel(x, 0).0 == [0, 0, 0, 255]));
     }
 
     #[test]

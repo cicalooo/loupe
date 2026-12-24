@@ -25,3 +25,5 @@ jobs:
       - name: Test
         # Live tests that need a Plasma session are #[ignore]d and skipped here.
         run: cargo test --locked
+      - name: Release build
+        run: cargo build --release --locked

@@ -18,8 +18,10 @@ optdepends=(
   'gst-plugins-good: recording (MP4)'
   'gst-plugins-bad: recording (NVENC, openh264)'
   'gst-plugin-pipewire: recording'
+  'gst-plugin-va: hardware-accelerated recording on AMD/Intel (VA-API)'
+  'pipewire: recording (pw-cli)'
   'zbar: QR code and barcode reading'
-  'ffmpeg: GIF export'
+  'ffmpeg: GIF export and joining paused recordings'
 )
 provides=("$_name")
 conflicts=("$_name")

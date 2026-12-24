@@ -8,41 +8,121 @@ mod pin;
 mod record;
 mod redact;
 
-use overlay::Action;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ExtendedColorType, GrayImage, ImageEncoder, RgbaImage};
+use overlay::Action;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: loupe [region|annotate|ocr [LANGS]|pin|record|color|qr|window|last|full|daemon] [--delay SECONDS]\n  LANGS: tesseract languages, e.g. eng+deu (default: tesseract's, eng)\n  --delay: wait 1-60 s before capturing (open a menu meanwhile)";
+#[derive(Debug)]
+pub struct Picked {
+    pub img: Option<RgbaImage>, // None for Action::Record
+    pub at: egui::Rect,
+    pub scale: f32,
+    pub origin: (i32, i32),
+    pub action: Action,
+}
+
+const USAGE: &str = "\
+usage: loupe [region|annotate|ocr [LANGS]|pin|record|color|qr|window|last|full|daemon] [--delay SECONDS] [-o PATH|-]
+  LANGS: tesseract languages, e.g. eng+deu (default: ocr_langs in loupe.conf, else eng)
+  --delay: wait 1-60 s before capturing (open a menu meanwhile)
+  -o, --output: write to PATH (or - for stdout on screenshot modes)
+  -h, --help: show this help and exit
+  -V, --version: show version and exit";
+
+const KNOWN_KEYS: &[&str] = &[
+    "capture_on_release",
+    "notify",
+    "save_dir",
+    "format",
+    "copy_only",
+    "ocr_langs",
+    "record_fps",
+    "record_cursor",
+    "record_max_seconds",
+    "record_audio",
+];
+
+#[derive(Debug, PartialEq)]
+enum Cli {
+    Help,
+    Version,
+    Run { mode: String, langs: Option<String>, delay: u64, output: Option<PathBuf> },
+}
 
 fn main() {
-    let Some((mode, langs, delay)) = parse_args(std::env::args().skip(1).collect()) else {
-        eprintln!("{USAGE}");
-        std::process::exit(2);
-    };
-    if let Err(e) = run(&mode, langs.as_deref(), delay) {
-        eprintln!("loupe: {e}");
-        std::process::exit(1);
+    match parse_args(std::env::args().skip(1).collect()) {
+        Some(Cli::Help) => println!("{USAGE}"),
+        Some(Cli::Version) => println!("loupe {}", env!("CARGO_PKG_VERSION")),
+        Some(Cli::Run { mode, langs, delay, output }) => {
+            if let Err(e) = run(&mode, langs.as_deref(), delay, output.as_deref()) {
+                eprintln!("loupe: {e}");
+                if mode != "daemon" && config_flag(&read_config(), "notify") {
+                    record::notify_info("loupe", &e.to_string());
+                }
+                std::process::exit(1);
+            }
+        }
+        None => {
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
     }
 }
 
-/// `[MODE [LANGS]] [--delay N]` → mode (default region), OCR languages, delay seconds.
-fn parse_args(mut args: Vec<String>) -> Option<(String, Option<String>, u64)> {
-    let mut delay = 0;
-    if let Some(i) = args.iter().position(|a| a == "--delay") {
-        delay = args.get(i + 1)?.parse().ok().filter(|d| (1..=60).contains(d))?;
-        args.drain(i..i + 2);
+/// `[MODE [LANGS]] [--delay N] [-o PATH|-]`
+fn parse_args(args: Vec<String>) -> Option<Cli> {
+    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        return Some(Cli::Help);
     }
-    let mut args = args.into_iter();
-    let mode = args.next().unwrap_or_else(|| "region".into());
-    let langs = args.next();
+    if args.iter().any(|a| matches!(a.as_str(), "-V" | "--version")) {
+        return Some(Cli::Version);
+    }
+    let (mut delay, mut output, mut pos) = (0u64, None::<PathBuf>, Vec::new());
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--delay" => {
+                if delay != 0 {
+                    return None;
+                }
+                delay = it.next()?.parse().ok().filter(|d| (1..=60).contains(d))?;
+            }
+            "-o" | "--output" => {
+                if output.is_some() {
+                    return None;
+                }
+                output = Some(PathBuf::from(it.next()?));
+            }
+            _ if a.starts_with('-') => return None,
+            _ => pos.push(a),
+        }
+    }
+    let mut pos = pos.into_iter();
+    let mode = pos.next().unwrap_or_else(|| "region".into());
+    let langs = pos.next();
+    if pos.next().is_some() {
+        return None;
+    }
     let valid_mode = matches!(mode.as_str(), "region" | "annotate" | "ocr" | "pin" | "record" | "color" | "qr" | "window" | "last" | "full" | "daemon");
-    let ok = valid_mode && args.next().is_none() && langs.as_deref().is_none_or(|l| mode == "ocr" && valid_langs(l));
-    ok.then_some((mode, langs, delay))
+    if !valid_mode || langs.as_deref().is_some_and(|l| mode != "ocr" || !valid_langs(l)) {
+        return None;
+    }
+    if mode == "daemon" && delay != 0 {
+        return None;
+    }
+    if output.is_some() && matches!(mode.as_str(), "daemon" | "ocr" | "qr" | "color" | "pin") {
+        return None;
+    }
+    if mode == "record" && output.as_deref() == Some(Path::new("-")) {
+        return None;
+    }
+    Some(Cli::Run { mode, langs, delay, output })
 }
 
 /// Tesseract language list like `eng` or `eng+deu+chi_sim`.
@@ -50,57 +130,100 @@ fn valid_langs(l: &str) -> bool {
     l.split('+').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
 }
 
-fn run(mode: &str, langs: Option<&str>, delay: u64) -> Res<()> {
+fn preview(text: &str) -> String {
+    let flat: String = text.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).collect();
+    let trimmed = flat.trim();
+    if trimmed.chars().count() <= 120 {
+        trimmed.to_owned()
+    } else {
+        let mut s: String = trimmed.chars().take(119).collect();
+        s.push('…');
+        s
+    }
+}
+
+fn resolve_ocr_langs(cli: Option<&str>, conf: &str) -> Res<Option<String>> {
+    if let Some(l) = cli {
+        return Ok(Some(l.to_owned()));
+    }
+    let Some(l) = config_value(conf, "ocr_langs") else { return Ok(None) };
+    if !valid_langs(l) {
+        return Err(format!("loupe.conf: invalid ocr_langs {l:?}").into());
+    }
+    Ok(Some(l.to_owned()))
+}
+
+fn run(mode: &str, langs: Option<&str>, delay: u64, output: Option<&Path>) -> Res<()> {
     if mode == "daemon" {
         return daemon::serve();
+    }
+    let conf = read_config();
+    for k in unknown_config_keys(&conf) {
+        eprintln!("loupe: loupe.conf: unknown key {k:?}");
     }
     if mode == "record" && record::stop_running() {
         return Ok(()); // this invocation was the "stop" press
     }
+    let langs = resolve_ocr_langs(langs, &conf)?;
+    let notify = config_flag(&conf, "notify");
     std::thread::sleep(std::time::Duration::from_secs(delay));
     let spotlight = (mode == "record").then(record::prepare); // warm its graphics during selection
-    let (img, at, action) = if mode == "full" {
-        (capture_rgba()?, None, Action::Save)
+    let picked = if mode == "full" {
+        Picked { img: Some(capture_rgba()?), at: egui::Rect::NOTHING, scale: 1., origin: (0, 0), action: Action::Save }
     } else if mode == "window" {
         let Some(shot) = capture::pick_window()? else {
             return Ok(()); // Esc in KWin's picker
         };
-        (RgbaImage::from_raw(shot.width, shot.height, shot.rgba).ok_or("capture size mismatch")?, None, Action::Save)
+        let img = RgbaImage::from_raw(shot.width, shot.height, shot.rgba).ok_or("capture size mismatch")?;
+        Picked { img: Some(img), at: egui::Rect::NOTHING, scale: 1., origin: (0, 0), action: Action::Save }
     } else if mode == "last" {
         let img = capture_rgba()?;
         let saved = runtime_file("loupe-last").ok().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
         let (x, y, w, h) = parse_crop(&saved, img.dimensions()).ok_or("no previous region (select one first)")?;
-        (image::imageops::crop_imm(&img, x, y, w, h).to_image(), None, Action::Save)
+        Picked { img: Some(image::imageops::crop_imm(&img, x, y, w, h).to_image()), at: egui::Rect::NOTHING, scale: 1., origin: (0, 0), action: Action::Save }
     } else {
         // The daemon (if running) has graphics warm; otherwise pay the startup here.
-        let picked = match daemon::request(mode)? {
+        let reply = match daemon::request(mode)? {
             Some(reply) => reply,
-            None => select(&mut layer::Gfx::new()?, mode)?,
+            None => select(&mut layer::Gfx::new()?, mode, langs.as_deref())?,
         };
-        let Some((img, at, action)) = picked else {
+        let Some(picked) = reply else {
             return Ok(()); // cancelled
         };
-        (img, Some(at), action)
+        picked
     };
-    if let (Some(at), Action::Record) = (at, action) {
+    if picked.action == Action::Record {
         // shortcut: from the toolbar the spotlight warms up only now (~100 ms without dim, overlapping
         // the stream setup); warming it during every region selection would cost a GPU context each time.
         let spotlight = spotlight.unwrap_or_else(record::prepare);
-        let path = out_path("VIDEOS", "Videos", "Screencasts", "mp4")?;
-        let opts = record::Options::from_conf(&read_config())?;
-        return record::start(spotlight, at, img.width() as f32 / at.width(), &path, &opts);
+        let path = match output {
+            Some(p) => {
+                if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent)?;
+                }
+                p.to_path_buf()
+            }
+            None => unique_path(&out_dir("VIDEOS", "Videos", "Screencasts")?, &local_stem(), "mp4")?,
+        };
+        let opts = record::Options::from_conf(&conf)?;
+        return record::start(spotlight, picked.at, picked.scale, picked.origin, &path, &opts);
     }
-    if action == Action::Color {
+    let img = picked.img.ok_or("missing captured image")?;
+    if picked.action == Action::Color {
         let [r, g, b, _] = img.get_pixel(0, 0).0;
         let hex = format!("#{r:02x}{g:02x}{b:02x}");
         println!("{hex}");
-        return copy("text/plain;charset=utf-8", hex.as_bytes());
+        copy("text/plain;charset=utf-8", hex.as_bytes())?;
+        if notify {
+            record::notify_info("Colour copied", &hex);
+        }
+        return Ok(());
     }
-    if action == Action::Ocr {
+    if picked.action == Action::Ocr {
         let g = ocr_prep(&img);
         let png = encode_png(&g, g.width(), g.height(), ExtendedColorType::L8)?;
         let mut args = vec!["stdin", "stdout", "--dpi", "300"];
-        if let Some(l) = langs {
+        if let Some(l) = langs.as_deref() {
             args.extend(["-l", l]);
         }
         let text = pipe_through("tesseract", &args, &png)?;
@@ -110,65 +233,167 @@ fn run(mode: &str, langs: Option<&str>, delay: u64) -> Res<()> {
             return Err("no text recognized".into());
         }
         println!("{text}");
-        return copy("text/plain;charset=utf-8", text.as_bytes());
-    }
-    let png = encode_png(&img, img.width(), img.height(), ExtendedColorType::Rgba8)?;
-    if action == Action::Qr {
-        let text = read_codes(&png)?;
-        println!("{text}");
-        return copy("text/plain;charset=utf-8", text.as_bytes());
-    }
-    if let (Some(at), Action::Pin) = (at, action) {
-        return pin::show(&img, at, &png);
-    }
-    let conf = read_config();
-    copy("image/png", &png)?; // PNG on the clipboard whatever the file format: what apps accept
-    if config_flag(&conf, "copy_only") {
+        copy("text/plain;charset=utf-8", text.as_bytes())?;
+        if notify {
+            record::notify_info("Text copied (OCR)", &preview(text));
+        }
         return Ok(());
     }
-    let (ext, file) = match config_value(&conf, "format").unwrap_or("png") {
-        "png" => ("png", png),
-        "jpg" | "jpeg" => ("jpg", encode_jpeg(&img)?),
-        "webp" => ("webp", encode_webp(&img)?),
-        f => return Err(format!("loupe.conf: unknown format {f:?} (png, jpg or webp)").into()),
-    };
-    let home = std::env::var("HOME")?;
-    let path = match config_value(&conf, "save_dir") {
-        Some(d) => timestamped(&expand_home(d, &home).ok_or("loupe.conf: save_dir must be absolute or start with ~/")?, ext)?,
-        None => out_path("PICTURES", "Pictures", "Screenshots", ext)?,
-    };
-    std::fs::write(&path, &file)?;
-    if config_flag(&conf, "notify") {
-        record::notify_saved("Screenshot saved", &path.display().to_string(), &path); // the shot is its own icon
+    let png = encode_png(&img, img.width(), img.height(), ExtendedColorType::Rgba8)?;
+    if picked.action == Action::Qr {
+        let text = read_codes(&png)?;
+        println!("{text}");
+        copy("text/plain;charset=utf-8", text.as_bytes())?;
+        if notify {
+            record::notify_info("QR / barcode copied", &preview(&text));
+        }
+        return Ok(());
     }
-    println!("{}", path.display());
+    if picked.action == Action::Pin {
+        return pin::show(&img, picked.at, &png);
+    }
+    if let Some(path) = save_screenshot(&img, &png, output)? {
+        println!("{}", path.display());
+    }
     Ok(())
 }
 
-/// A new timestamped file path in `<XDG_<kind>_DIR>/<sub>/`, creating the folder.
-fn out_path(kind: &str, fallback: &str, sub: &str, ext: &str) -> Res<std::path::PathBuf> {
+/// Copies PNG to the clipboard (except for `-o -`) and saves to `custom_out` or the configured folder.
+pub fn save_screenshot(img: &RgbaImage, png: &[u8], custom_out: Option<&Path>) -> Res<Option<PathBuf>> {
+    let conf = read_config();
+    if custom_out == Some(Path::new("-")) {
+        let file = encode_for_format(config_value(&conf, "format").unwrap_or("png"), img, png)?;
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(&file)?;
+        stdout.flush()?;
+        return Ok(None);
+    }
+    copy("image/png", png)?; // PNG on the clipboard whatever the file format: what apps accept
+    let path = if let Some(p) = custom_out {
+        let fmt = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .filter(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "webp"))
+            .unwrap_or_else(|| config_value(&conf, "format").unwrap_or("png").to_owned());
+        let file = encode_for_format(&fmt, img, png)?;
+        if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(p, &file)?;
+        p.to_path_buf()
+    } else {
+        if config_flag(&conf, "copy_only") {
+            return Ok(None);
+        }
+        let fmt = config_value(&conf, "format").unwrap_or("png");
+        let ext = match fmt {
+            "png" => "png",
+            "jpg" | "jpeg" => "jpg",
+            "webp" => "webp",
+            f => return Err(format!("loupe.conf: unknown format {f:?} (png, jpg or webp)").into()),
+        };
+        let file = encode_for_format(fmt, img, png)?;
+        let home = std::env::var("HOME")?;
+        let dir = match config_value(&conf, "save_dir") {
+            Some(d) => expand_home(d, &home).ok_or("loupe.conf: save_dir must be absolute or start with ~/")?,
+            None => out_dir("PICTURES", "Pictures", "Screenshots")?,
+        };
+        write_unique(&dir, &local_stem(), ext, &file)?
+    };
+    if config_flag(&conf, "notify") {
+        record::notify_saved("Screenshot saved", &path.display().to_string(), &path); // the shot is its own icon
+    }
+    Ok(Some(path))
+}
+
+fn encode_for_format(fmt: &str, img: &RgbaImage, png: &[u8]) -> Res<Vec<u8>> {
+    match fmt {
+        "png" => Ok(png.to_vec()),
+        "jpg" | "jpeg" => encode_jpeg(img),
+        "webp" => encode_webp(img),
+        f => Err(format!("loupe.conf: unknown format {f:?} (png, jpg or webp)").into()),
+    }
+}
+
+/// `<XDG_<kind>_DIR>/<sub>/`.
+fn out_dir(kind: &str, fallback: &str, sub: &str) -> Res<PathBuf> {
     let home = std::env::var("HOME")?;
     let config = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| format!("{home}/.config"));
     let user_dirs = std::fs::read_to_string(format!("{config}/user-dirs.dirs")).ok();
-    timestamped(&user_dir(&home, user_dirs.as_deref(), kind, fallback).join(sub), ext)
+    Ok(user_dir(&home, user_dirs.as_deref(), kind, fallback).join(sub))
 }
 
-/// `<dir>/loupe-<unix ms>.<ext>`, creating `dir`.
-fn timestamped(dir: &std::path::Path, ext: &str) -> Res<std::path::PathBuf> {
+/// Local human-readable stem like `loupe-2026-12-23_15-59-20`.
+fn local_stem() -> String {
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let t = secs as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return format!("loupe-{secs}");
+    }
+    format_timestamp(&tm)
+}
+
+fn format_timestamp(tm: &libc::tm) -> String {
+    format!(
+        "loupe-{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    )
+}
+
+fn candidate_path(dir: &Path, stem: &str, ext: &str, n: u32) -> PathBuf {
+    if n == 0 { dir.join(format!("{stem}.{ext}")) } else { dir.join(format!("{stem}-{n}.{ext}")) }
+}
+
+/// Atomically creates and writes `<dir>/<stem>[-N].<ext>`, creating `dir` first.
+fn write_unique(dir: &Path, stem: &str, ext: &str, data: &[u8]) -> Res<PathBuf> {
     std::fs::create_dir_all(dir)?;
-    let ts = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
-    Ok(dir.join(format!("loupe-{ts}.{ext}")))
+    for n in 0..1000 {
+        let path = candidate_path(dir, stem, ext, n);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => {
+                f.write_all(data)?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(format!("could not allocate a unique filename in {}", dir.display()).into())
 }
 
-/// `~/x` or `$HOME/x` under `home`, an absolute path as is; None for a relative one.
-fn expand_home(p: &str, home: &str) -> Option<std::path::PathBuf> {
-    let rest = p.strip_prefix("~/").or_else(|| p.strip_prefix("$HOME/"));
-    let p = rest.map_or_else(|| p.to_string(), |r| format!("{home}/{r}"));
+/// Picks a non-existing `<dir>/<stem>[-N].<ext>`, creating `dir` first.
+fn unique_path(dir: &Path, stem: &str, ext: &str) -> Res<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    for n in 0..1000 {
+        let path = candidate_path(dir, stem, ext, n);
+        if !path.exists() {
+            return Ok(path);
+        }
+    }
+    Err(format!("could not allocate a unique filename in {}", dir.display()).into())
+}
+
+/// `~`, `~/x`, `$HOME`, or `$HOME/x` under `home`, an absolute path as is; None for a relative one.
+fn expand_home(p: &str, home: &str) -> Option<PathBuf> {
+    let p = if p == "~" || p == "$HOME" {
+        home.to_string()
+    } else if let Some(rest) = p.strip_prefix("~/").or_else(|| p.strip_prefix("$HOME/")) {
+        format!("{home}/{rest}")
+    } else {
+        p.to_string()
+    };
     p.starts_with('/').then(|| p.into())
 }
 
 /// `XDG_<kind>_DIR` from user-dirs.dirs (`"$HOME/..."` or absolute), else `~/<fallback>`.
-fn user_dir(home: &str, user_dirs: Option<&str>, kind: &str, fallback: &str) -> std::path::PathBuf {
+fn user_dir(home: &str, user_dirs: Option<&str>, kind: &str, fallback: &str) -> PathBuf {
     let key = format!("XDG_{kind}_DIR=");
     user_dirs
         .into_iter()
@@ -176,7 +401,7 @@ fn user_dir(home: &str, user_dirs: Option<&str>, kind: &str, fallback: &str) -> 
         .find_map(|l| l.trim().strip_prefix(key.as_str()))
         .map(|v| v.trim_matches('"').replace("$HOME", home))
         .filter(|v| v.starts_with('/'))
-        .map_or_else(|| std::path::Path::new(home).join(fallback), Into::into)
+        .map_or_else(|| Path::new(home).join(fallback), Into::into)
 }
 
 fn capture_rgba() -> Res<RgbaImage> {
@@ -184,12 +409,11 @@ fn capture_rgba() -> Res<RgbaImage> {
     Ok(RgbaImage::from_raw(shot.width, shot.height, shot.rgba).ok_or("capture size mismatch")?)
 }
 
-/// Capture, let the user select (and annotate), and return the finished crop with its logical
-/// on-screen rect and what to do with it. None if cancelled.
+/// Capture, let the user select (and annotate), and return the finished selection. None if cancelled.
 ///
 /// `region` shows the toolbar after the drag (or confirms on release with `capture_on_release = true`
 /// in ~/.config/loupe/loupe.conf); `annotate` always shows it; `ocr`, `pin`, `record` confirm on release.
-pub fn select(gfx: &mut layer::Gfx, mode: &str) -> Res<Option<(RgbaImage, egui::Rect, Action)>> {
+pub fn select(gfx: &mut layer::Gfx, mode: &str, langs: Option<&str>) -> Res<Option<Picked>> {
     let mut img = capture_rgba()?;
     let fixed = match mode {
         "ocr" => Some(Action::Ocr),
@@ -199,8 +423,13 @@ pub fn select(gfx: &mut layer::Gfx, mode: &str) -> Res<Option<(RgbaImage, egui::
         "qr" => Some(Action::Qr),
         _ => None,
     };
-    let instant = fixed.is_some() || (mode == "region" && config_flag(&read_config(), "capture_on_release"));
-    let Some(sel) = overlay::select(gfx, &img, instant, mode == "color")? else {
+    let conf = read_config();
+    let instant = fixed.is_some() || (mode == "region" && config_flag(&conf, "capture_on_release"));
+    let ocr_langs = match langs {
+        Some(l) => Some(l.to_owned()),
+        None => resolve_ocr_langs(None, &conf).ok().flatten(),
+    };
+    let Some(sel) = overlay::select(gfx, &img, instant, mode == "color", ocr_langs.as_deref())? else {
         return Ok(None);
     };
     let (x, y, w, h) = sel.crop;
@@ -208,14 +437,18 @@ pub fn select(gfx: &mut layer::Gfx, mode: &str) -> Res<Option<(RgbaImage, egui::
         let _ = std::fs::write(p, format!("{x} {y} {w} {h}\n")); // for `loupe last`
     }
     let action = if sel.action == Action::Color { Action::Color } else { fixed.unwrap_or(sel.action) }; // C works in every mode
-    if !matches!(action, Action::Record | Action::Color) && !sel.pixelate.is_empty() {
-        markup::pixelate_all(&mut img, &sel.pixelate);
+    let scale = w as f32 / sel.at.width().max(1e-3);
+    if action == Action::Record {
+        return Ok(Some(Picked { img: None, at: sel.at, scale, origin: sel.origin, action }));
+    }
+    if action != Action::Color && !sel.redact.is_empty() {
+        markup::redact_all(&mut img, &sel.redact);
     }
     let mut img = image::imageops::crop_imm(&img, x, y, w, h).to_image();
-    if !matches!(action, Action::Record | Action::Color) && let Some(layer) = sel.marks {
+    if action != Action::Color && let Some(layer) = sel.marks {
         markup::blend_premul(&mut img, &layer);
     }
-    Ok(Some((img, sel.at, action)))
+    Ok(Some(Picked { img: Some(img), at: sel.at, scale, origin: sel.origin, action }))
 }
 
 fn action_keeps_region(a: Action) -> bool {
@@ -230,16 +463,16 @@ fn parse_crop(s: &str, (sw, sh): (u32, u32)) -> Option<markup::Crop> {
 }
 
 /// A file in `$XDG_RUNTIME_DIR` (per-user, cleared at logout), or a private 0700 per-UID folder under /tmp.
-pub fn runtime_file(name: &str) -> std::io::Result<std::path::PathBuf> {
+pub fn runtime_file(name: &str) -> std::io::Result<PathBuf> {
     if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") && dir.starts_with('/') {
-        return Ok(std::path::Path::new(&dir).join(name));
+        return Ok(Path::new(&dir).join(name));
     }
     let uid = unsafe { libc::geteuid() };
-    Ok(private_runtime_dir(std::path::Path::new("/tmp"), uid)?.join(name))
+    Ok(private_runtime_dir(Path::new("/tmp"), uid)?.join(name))
 }
 
 /// Creates or verifies a non-symlink 0700 directory `<base>/loupe-<uid>` owned by `uid`.
-fn private_runtime_dir(base: &std::path::Path, uid: u32) -> std::io::Result<std::path::PathBuf> {
+fn private_runtime_dir(base: &Path, uid: u32) -> std::io::Result<PathBuf> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     let dir = base.join(format!("loupe-{uid}"));
     match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
@@ -265,12 +498,32 @@ fn read_config() -> String {
     std::fs::read_to_string(format!("{dir}/loupe/loupe.conf")).unwrap_or_default()
 }
 
-/// The value of the last `key = value` line; `#` starts a comment.
+/// Strips a `# ...` comment only when `#` starts the line or follows whitespace, preserving `#` in paths.
+fn strip_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            return &line[..i];
+        }
+    }
+    line
+}
+
+/// The value of the last `key = value` line.
 fn config_value<'a>(conf: &'a str, key: &str) -> Option<&'a str> {
     conf.lines()
-        .filter_map(|l| l.split('#').next()?.split_once('='))
+        .filter_map(|l| strip_comment(l).split_once('='))
         .rfind(|(k, _)| k.trim() == key)
         .map(|(_, v)| v.trim())
+}
+
+/// Keys present in `conf` that are not in `KNOWN_KEYS` (helps catch typos).
+fn unknown_config_keys(conf: &str) -> Vec<&str> {
+    conf.lines()
+        .filter_map(|l| strip_comment(l).split_once('='))
+        .map(|(k, _)| k.trim())
+        .filter(|k| !k.is_empty() && !KNOWN_KEYS.contains(k))
+        .collect()
 }
 
 /// `key = true` (or yes/1/on).
@@ -332,6 +585,17 @@ pub fn copy(mime: &str, data: &[u8]) -> Res<()> {
     run_with_stdin("wl-copy", &["--type", mime], data, Stdio::null()).map(drop)
 }
 
+/// Reads plain text from the Wayland clipboard via wl-paste.
+pub fn paste_text() -> Option<String> {
+    let out = Command::new("wl-paste")
+        .args(["--no-newline", "--type", "text/plain;charset=utf-8"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .or_else(|| Command::new("wl-paste").args(["--no-newline"]).output().ok().filter(|o| o.status.success()))?;
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 fn pipe_through(cmd: &str, args: &[&str], input: &[u8]) -> Res<Vec<u8>> {
     run_with_stdin(cmd, args, input, Stdio::piped())
 }
@@ -361,11 +625,11 @@ mod tests {
     fn user_dir_follows_user_dirs() {
         let f = "# comment\nXDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_PICTURES_DIR=\"$HOME/Bilder\"\n";
         let pics = |f| user_dir("/h", f, "PICTURES", "Pictures");
-        assert_eq!(pics(Some(f)), std::path::Path::new("/h/Bilder"));
-        assert_eq!(pics(Some("XDG_PICTURES_DIR=\"/mnt/pics\"")), std::path::Path::new("/mnt/pics"));
-        assert_eq!(pics(None), std::path::Path::new("/h/Pictures"));
-        assert_eq!(pics(Some("XDG_PICTURES_DIR=\"rel\"")), std::path::Path::new("/h/Pictures"));
-        assert_eq!(user_dir("/h", Some(f), "VIDEOS", "Videos"), std::path::Path::new("/h/Videos"));
+        assert_eq!(pics(Some(f)), Path::new("/h/Bilder"));
+        assert_eq!(pics(Some("XDG_PICTURES_DIR=\"/mnt/pics\"")), Path::new("/mnt/pics"));
+        assert_eq!(pics(None), Path::new("/h/Pictures"));
+        assert_eq!(pics(Some("XDG_PICTURES_DIR=\"rel\"")), Path::new("/h/Pictures"));
+        assert_eq!(user_dir("/h", Some(f), "VIDEOS", "Videos"), Path::new("/h/Videos"));
     }
 
     #[test]
@@ -379,15 +643,42 @@ mod tests {
     }
 
     #[test]
-    fn reads_config_values_and_expands_home() {
-        let conf = "format = jpg # small\nsave_dir=~/Shots\nformat = webp\n";
+    fn reads_config_values_expands_home_and_flags_typos() {
+        let conf = "format = jpg # small\nsave_dir=~/Shots/#work # keep hash\nformat = webp\nocr_langs = eng+deu\n";
         assert_eq!(config_value(conf, "format"), Some("webp"));
-        assert_eq!(config_value(conf, "save_dir"), Some("~/Shots"));
+        assert_eq!(config_value(conf, "save_dir"), Some("~/Shots/#work"));
+        assert_eq!(config_value(conf, "ocr_langs"), Some("eng+deu"));
         assert_eq!(config_value(conf, "missing"), None);
+        assert!(unknown_config_keys(conf).is_empty());
+        assert_eq!(unknown_config_keys("formt = png\nnotify = true\n"), ["formt"]);
+        assert_eq!(expand_home("~", "/h"), Some("/h".into()));
+        assert_eq!(expand_home("$HOME", "/h"), Some("/h".into()));
         assert_eq!(expand_home("~/Shots", "/h"), Some("/h/Shots".into()));
         assert_eq!(expand_home("$HOME/a b", "/h"), Some("/h/a b".into()));
         assert_eq!(expand_home("/mnt/x", "/h"), Some("/mnt/x".into()));
         assert_eq!(expand_home("Shots", "/h"), None);
+    }
+
+    #[test]
+    fn formats_timestamps_and_suffixes_collisions() {
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        tm.tm_year = 126; // 2026
+        tm.tm_mon = 11; // December
+        tm.tm_mday = 23;
+        tm.tm_hour = 9;
+        tm.tm_min = 5;
+        tm.tm_sec = 7;
+        assert_eq!(format_timestamp(&tm), "loupe-2026-12-23_09-05-07");
+
+        let dir = std::env::temp_dir().join(format!("loupe-uniq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p0 = write_unique(&dir, "shot", "png", b"a").unwrap();
+        let p1 = write_unique(&dir, "shot", "png", b"b").unwrap();
+        let p2 = write_unique(&dir, "shot", "png", b"c").unwrap();
+        assert_eq!(p0.file_name().unwrap(), "shot.png");
+        assert_eq!(p1.file_name().unwrap(), "shot-1.png");
+        assert_eq!(p2.file_name().unwrap(), "shot-2.png");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -422,15 +713,40 @@ mod tests {
     }
 
     #[test]
-    fn parses_mode_langs_and_delay() {
+    fn parses_mode_langs_delay_and_flags() {
         let p = |a: &str| parse_args(a.split_whitespace().map(String::from).collect());
-        assert_eq!(p(""), Some(("region".into(), None, 0)));
-        assert_eq!(p("ocr eng+deu"), Some(("ocr".into(), Some("eng+deu".into()), 0)));
-        assert_eq!(p("region --delay 3"), Some(("region".into(), None, 3)));
-        assert_eq!(p("--delay 5 ocr deu"), Some(("ocr".into(), Some("deu".into()), 5)));
-        assert_eq!(p("--delay 2"), Some(("region".into(), None, 2)));
-        assert_eq!(p("window --delay 2"), Some(("window".into(), None, 2)));
-        for bad in ["bogus", "region eng", "ocr eng extra", "region --delay", "region --delay 0", "region --delay 61", "region --delay x", "ocr ../x"] {
+        let run = |mode: &str, langs: Option<&str>, delay: u64, output: Option<&str>| {
+            Some(Cli::Run { mode: mode.into(), langs: langs.map(String::from), delay, output: output.map(PathBuf::from) })
+        };
+        assert_eq!(p("-h"), Some(Cli::Help));
+        assert_eq!(p("--help"), Some(Cli::Help));
+        assert_eq!(p("-V"), Some(Cli::Version));
+        assert_eq!(p("--version"), Some(Cli::Version));
+        assert_eq!(p(""), run("region", None, 0, None));
+        assert_eq!(p("ocr eng+deu"), run("ocr", Some("eng+deu"), 0, None));
+        assert_eq!(p("region --delay 3"), run("region", None, 3, None));
+        assert_eq!(p("--delay 5 ocr deu"), run("ocr", Some("deu"), 5, None));
+        assert_eq!(p("--delay 2"), run("region", None, 2, None));
+        assert_eq!(p("window --delay 2"), run("window", None, 2, None));
+        assert_eq!(p("full -o /tmp/a.png"), run("full", None, 0, Some("/tmp/a.png")));
+        assert_eq!(p("full -o -"), run("full", None, 0, Some("-")));
+        assert_eq!(p("record --output /tmp/v.mp4"), run("record", None, 0, Some("/tmp/v.mp4")));
+        for bad in [
+            "bogus",
+            "region eng",
+            "ocr eng extra",
+            "region --delay",
+            "region --delay 0",
+            "region --delay 61",
+            "region --delay x",
+            "ocr ../x",
+            "daemon --delay 5",
+            "daemon -o /tmp/a",
+            "ocr -o /tmp/a",
+            "record -o -",
+            "full -o",
+            "full --unknown",
+        ] {
             assert_eq!(p(bad), None, "{bad:?}");
         }
     }

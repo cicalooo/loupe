@@ -29,6 +29,7 @@ pub enum Icon {
     Label, // text on a filled background
     Bold,
     Italic,
+    Blackout,
 }
 
 const RED: Color32 = Color32::from_rgb(230, 40, 40);
@@ -197,6 +198,7 @@ pub fn paint(p: &Painter, icon: Icon, b: Rect, c: Color32) {
             line(&[(10.5, 3.), (6.5, 13.)]);
             line(&[(3.5, 13.), (9.5, 13.)]);
         }
+        Icon::Blackout => _ = p.rect_filled(Rect::from_min_max(at(2., 3.), at(14., 13.)), 1., c),
         Icon::Cancel => {
             line(&[(3.5, 3.5), (12.5, 12.5)]);
             line(&[(12.5, 3.5), (3.5, 12.5)]);
@@ -214,7 +216,7 @@ mod tests {
         let all = [
             Icon::Arrow, Icon::Line, Icon::Box, Icon::Ellipse, Icon::Pen, Icon::Highlight, Icon::Move,
             Icon::Number, Icon::Pixelate, Icon::Text, Icon::Redact, Icon::Undo, Icon::Redo, Icon::Ocr, Icon::Qr, Icon::Pin, Icon::Record, Icon::Save, Icon::Cancel,
-            Icon::Width(0), Icon::Width(1), Icon::Width(2), Icon::Sans, Icon::Mono, Icon::Label, Icon::Bold, Icon::Italic,
+            Icon::Width(0), Icon::Width(1), Icon::Width(2), Icon::Sans, Icon::Mono, Icon::Label, Icon::Bold, Icon::Italic, Icon::Blackout,
         ];
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {

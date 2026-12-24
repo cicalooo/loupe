@@ -128,12 +128,10 @@ extern "C" fn on_sigint(_: libc::c_int) {
     STOP_SIGNAL.store(true, Ordering::Relaxed); // async-signal-safe: an atomic store only
 }
 
-/// Records `at` (logical points on the output) at `scale` physical px per point until Stop, Cancel,
-/// or another `loupe record`.
-// shortcut: assumes the captured output sits at the compositor origin (single monitor); add the
-// output's logical position when multi-monitor capture lands.
-pub fn start(mut ui: Spotlight, at: egui::Rect, scale: f32, out: &Path, opts: &Options) -> Res<()> {
-    let stream = Stream::open(at, scale, opts.cursor)?;
+/// Records `at` (logical points on the output at compositor `origin`) at `scale` physical px per
+/// point until Stop, Cancel, or another `loupe record`.
+pub fn start(mut ui: Spotlight, at: egui::Rect, scale: f32, origin: (i32, i32), out: &Path, opts: &Options) -> Res<()> {
+    let stream = Stream::open(at, scale, origin, opts.cursor)?;
     if let Some(tx) = ui.region.take() {
         let _ = tx.send((at, scale));
     }
@@ -324,7 +322,7 @@ struct Stream {
 }
 
 impl Stream {
-    fn open(at: egui::Rect, scale: f32, cursor: bool) -> Res<Stream> {
+    fn open(at: egui::Rect, scale: f32, origin: (i32, i32), cursor: bool) -> Res<Stream> {
         let conn = Connection::connect_to_env()?;
         let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
         let qh = queue.handle();
@@ -332,7 +330,7 @@ impl Stream {
             .bind(&qh, 3..=4, ())
             .map_err(|e| format!("KWin screencast unavailable ({e}); `make install` so loupe.desktop grants it"))?;
         let (w, h) = (even(at.width() * scale), even(at.height() * scale)); // H.264 4:2:0 needs even sizes
-        let (x, y) = (at.min.x.round() as i32, at.min.y.round() as i32);
+        let (x, y) = (at.min.x.round() as i32 + origin.0, at.min.y.round() as i32 + origin.1);
         let (lw, lh) = ((w as f32 / scale).round() as u32, (h as f32 / scale).round() as u32);
         let pointer = if cursor { POINTER_EMBEDDED } else { POINTER_HIDDEN };
         let s = sc.stream_region(x, y, lw, lh, scale as f64, pointer, &qh, ());
@@ -345,12 +343,22 @@ impl Stream {
     }
 }
 
-/// gst-launch arguments: PipeWire stream → H.264 (NVENC when present, encode only; else openh264) → MP4.
+/// Picks the best available H.264 encoder for `size`: NVENC, then VA-API (AMD/Intel), then openh264.
+fn select_encoder((w, h): (u32, u32), has: impl Fn(&str) -> bool) -> &'static [&'static str] {
+    if (160..=4096).contains(&w) && (64..=4096).contains(&h) && has("nvh264enc") {
+        &["nvh264enc"]
+    } else if (64..=4096).contains(&w) && (64..=4096).contains(&h) && has("vah264enc") {
+        &["vah264enc"]
+    } else {
+        &["openh264enc", "bitrate=8000000"]
+    }
+}
+
+/// gst-launch arguments: PipeWire stream → H.264 (NVENC/VA-API when present; else openh264) → MP4.
 fn pipeline(stream: &Stream, out: &Path, opts: &Options) -> Vec<String> {
-    let (w, h) = stream.size;
-    let fits_nvenc = (160..=4096).contains(&w) && (64..=4096).contains(&h); // nvh264enc caps limits
-    let nvenc = fits_nvenc && Command::new("gst-inspect-1.0").args(["--exists", "nvh264enc"]).status().is_ok_and(|s| s.success());
-    let enc: &[&str] = if nvenc { &["nvh264enc"] } else { &["openh264enc", "bitrate=8000000"] };
+    let enc = select_encoder(stream.size, |elem| {
+        Command::new("gst-inspect-1.0").args(["--exists", elem]).status().is_ok_and(|s| s.success())
+    });
     let src = ["pipewiresrc".to_string(), format!("target-object={}", stream.serial), "do-timestamp=true".into()];
     launch_args(&src, stream.size, enc, out, opts)
 }
@@ -432,6 +440,19 @@ pub fn notify_saved(title: &str, icon: &str, path: &Path) {
     let uri = file_uri(path);
     let args = ["-c", NOTIFY_SH, "loupe-notify", icon, title, &path.display().to_string(), &uri];
     let spawned = Command::new("sh").args(args).stdin(Stdio::null()).stdout(Stdio::null()).spawn();
+    if let Err(e) = spawned {
+        eprintln!("loupe: notify: {e}");
+    }
+}
+
+/// Fire-and-forget desktop notification for hotkey actions (OCR, QR, colour pick, errors).
+pub fn notify_info(title: &str, body: &str) {
+    let spawned = Command::new("notify-send")
+        .args(["-a", "loupe", "--", title, body])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
     if let Err(e) = spawned {
         eprintln!("loupe: notify: {e}");
     }
@@ -520,7 +541,7 @@ mod tests {
     #[test]
     #[ignore]
     fn pause_and_resume_make_two_segments() {
-        let stream = Stream::open(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320., 180.)), 1., true).unwrap();
+        let stream = Stream::open(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320., 180.)), 1., (0, 0), true).unwrap();
         let out = std::env::temp_dir().join(format!("loupe-pause-{}.mp4", std::process::id()));
         let (region, _) = mpsc::channel();
         let ui = Spotlight { region: Some(region), action: Arc::new(AtomicU8::new(RUNNING)), paused: Arc::new(AtomicBool::new(false)), thread: None };
@@ -543,7 +564,7 @@ mod tests {
     }
 
     fn record_for_a_moment(size: egui::Vec2, i: usize) {
-        let stream = Stream::open(egui::Rect::from_min_size(egui::Pos2::ZERO, size), 1., true).unwrap();
+        let stream = Stream::open(egui::Rect::from_min_size(egui::Pos2::ZERO, size), 1., (0, 0), true).unwrap();
         let out = std::env::temp_dir().join(format!("loupe-test-{}-{i}.mp4", std::process::id()));
         let mut child = Command::new("gst-launch-1.0").args(pipeline(&stream, &out, &Options::from_conf("").unwrap())).spawn().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(1500));
@@ -656,5 +677,17 @@ mod tests {
     fn join_parts_rejects_empty_recording() {
         let out = std::env::temp_dir().join("loupe-empty-join.mp4");
         assert_eq!(join_parts(&[], &out).unwrap_err().to_string(), "no recording captured");
+    }
+
+    #[test]
+    fn selects_nvenc_then_vaapi_then_openh264() {
+        let both = |e: &str| matches!(e, "nvh264enc" | "vah264enc");
+        let va_only = |e: &str| e == "vah264enc";
+        let none = |_: &str| false;
+        assert_eq!(select_encoder((1920, 1080), both), ["nvh264enc"]);
+        assert_eq!(select_encoder((1920, 1080), va_only), ["vah264enc"]);
+        assert_eq!(select_encoder((128, 128), both), ["vah264enc"]); // below NVENC min width (160)
+        assert_eq!(select_encoder((32, 32), both)[0], "openh264enc"); // below both mins
+        assert_eq!(select_encoder((1920, 1080), none)[0], "openh264enc");
     }
 }

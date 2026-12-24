@@ -72,6 +72,15 @@ fn input_id() -> egui::Id {
     egui::Id::unique("loupe-input-rect")
 }
 
+/// Logical rect of the output displaying the current surface, if the compositor reported it.
+pub fn output_rect(ctx: &egui::Context) -> Option<Rect> {
+    ctx.data(|d| d.get_temp::<Option<Rect>>(output_rect_id())).flatten()
+}
+
+fn output_rect_id() -> egui::Id {
+    egui::Id::unique("loupe-output-rect")
+}
+
 /// One-shot: connect, show one surface, tear everything down.
 pub fn run<T>(px: Size, place: Place, setup: impl FnOnce(&egui::Context) -> T, frame: impl FnMut(&mut egui::Ui, &T) -> Step) -> Res<Option<Vec<u8>>> {
     Gfx::new()?.run(px, place, setup, frame)
@@ -98,16 +107,17 @@ pub struct Gfx {
 impl Gfx {
     pub fn new() -> Res<Gfx> {
         let conn = Connection::connect_to_env()?;
-        let (globals, queue) = registry_queue_init(&conn)?;
+        let (globals, mut queue) = registry_queue_init(&conn)?;
         let qh = queue.handle();
         let compositor = CompositorState::bind(&globals, &qh)?;
         let layer_shell = LayerShell::bind(&globals, &qh).map_err(|e| format!("layer shell unavailable: {e}"))?;
         let viewporter: WpViewporter = globals.bind(&qh, 1..=1, ())?;
-        let st = State {
+        let mut st = State {
             registry: RegistryState::new(&globals),
             seats: SeatState::new(&globals, &qh),
             outputs: OutputState::new(&globals, &qh),
             layer: None,
+            output: None,
             cursor_shapes: CursorShapeManager::bind(&globals, &qh).ok(),
             shape_device: None,
             enter_serial: None,
@@ -119,6 +129,7 @@ impl Gfx {
             repeat: Some((600, 25)), // until the compositor sends its own repeat_info
             held: None,
         };
+        queue.roundtrip(&mut st)?; // populate initial wl_output / xdg_output info
 
         let egl = egl::Instance::new(egl::Static);
         let display = unsafe { egl.get_display(conn.backend().display_ptr() as egl::NativeDisplayType) }.ok_or("no EGL display")?;
@@ -137,6 +148,11 @@ impl Gfx {
         };
         let painter = egui_glow::Painter::new(Arc::new(gl), "", None, false)?;
         Ok(Gfx { conn, queue, st, compositor, layer_shell, viewporter, egl, display, config, context, painter, ctx: egui::Context::default(), watch: None })
+    }
+
+    /// Logical origin (x, y) of the output that last hosted a surface, or (0, 0) if unknown.
+    pub fn last_output_origin(&self) -> (i32, i32) {
+        self.st.output_rect().map_or((0, 0), |r| (r.min.x.round() as i32, r.min.y.round() as i32))
     }
 
     /// While set, a surface closes (as if cancelled) once this fd becomes readable or hangs up:
@@ -188,7 +204,7 @@ impl Gfx {
         let wl_surface = layer.wl_surface().clone();
 
         let st = &mut self.st;
-        (st.layer, st.logical, st.closed, st.enter_serial, st.shape, st.held) = (Some(layer), None, false, None, Shape::Crosshair, None);
+        (st.layer, st.output, st.logical, st.closed, st.enter_serial, st.shape, st.held) = (Some(layer), None, None, false, None, Shape::Crosshair, None);
         st.events.clear();
         let result = (|| {
             while st.logical.is_none() {
@@ -197,14 +213,14 @@ impl Gfx {
                     return Ok(None);
                 }
             }
-            let [lw, lh] = st.logical.unwrap();
+            let [mut lw, mut lh] = st.logical.unwrap();
             let px = match size {
                 Size::Px(px) => px,
                 Size::Scale(s) => [(lw as f32 * s).round() as u32, (lh as f32 * s).round() as u32],
             };
             // Buffer at capture resolution, scaled by the compositor to the logical size: pixel-exact at any scale.
             viewport.set_destination(lw as i32, lh as i32);
-            let ppp = px[0] as f32 / lw as f32;
+            let mut ppp = px[0] as f32 / lw as f32;
 
             let (egl, display) = (&self.egl, self.display);
             let wl_egl = wayland_egl::WlEglSurface::new(wl_surface.id(), px[0] as i32, px[1] as i32)?;
@@ -235,6 +251,7 @@ impl Gfx {
                         continue;
                     }
                 }
+                ctx.data_mut(|d| d.insert_temp(output_rect_id(), st.output_rect()));
                 let mut raw = egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(lw as f32, lh as f32))),
                     events: std::mem::take(&mut st.events),
@@ -247,6 +264,15 @@ impl Gfx {
                 for cmd in out.viewport_output.get(&ViewportId::ROOT).map_or(&[][..], |v| &v.commands) {
                     if let (egui::ViewportCommand::OuterPosition(p), Some(l)) = (cmd, &st.layer) {
                         l.set_margin(p.y.round() as i32, 0, 0, p.x.round() as i32);
+                    }
+                    if let (egui::ViewportCommand::InnerSize(sz), Some(l)) = (cmd, &st.layer) {
+                        let (nw, nh) = (sz.x.round().max(1.) as u32, sz.y.round().max(1.) as u32);
+                        if (nw, nh) != (lw, lh) {
+                            (lw, lh) = (nw, nh);
+                            l.set_size(lw, lh);
+                            viewport.set_destination(lw as i32, lh as i32);
+                            ppp = px[0] as f32 / lw as f32;
+                        }
                     }
                 }
                 let wanted: Option<Rect> = ctx.data(|d| d.get_temp(input_id()));
@@ -366,6 +392,7 @@ struct State {
     seats: SeatState,
     outputs: OutputState,
     layer: Option<LayerSurface>, // the surface being shown, if any
+    output: Option<wl_output::WlOutput>, // the output hosting `layer`, kept after run() for last_output_origin
     cursor_shapes: Option<CursorShapeManager>,
     shape_device: Option<WpCursorShapeDeviceV1>,
     enter_serial: Option<u32>, // cursor shapes may only be set with the latest enter serial
@@ -376,6 +403,15 @@ struct State {
     closed: bool,
     repeat: Option<(u32, u32)>, // key repeat delay ms, rate per second; None = disabled
     held: Option<(KeyEvent, std::time::Instant)>, // the key to repeat and when it next fires
+}
+
+impl State {
+    fn output_rect(&self) -> Option<Rect> {
+        let info = self.output.as_ref().and_then(|o| self.outputs.info(o))?;
+        let (x, y) = info.logical_position.unwrap_or(info.location);
+        let (w, h) = info.logical_size?;
+        Some(Rect::from_min_size(pos2(x as f32, y as f32), vec2(w as f32, h as f32)))
+    }
 }
 
 impl LayerShellHandler for State {
@@ -533,7 +569,11 @@ impl CompositorHandler for State {
     fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
-    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, output: &wl_output::WlOutput) {
+        if self.layer.as_ref().is_some_and(|l| l.wl_surface() == surface) {
+            self.output = Some(output.clone());
+        }
+    }
     fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
 }
 

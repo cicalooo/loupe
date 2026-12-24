@@ -17,9 +17,11 @@ build:
 # KWin grants ScreenShot2 only to the exe named in the desktop file, so both name the final $(BIN).
 files:
 	install -Dm755 target/release/loupe $(DESTDIR)$(BIN)
-	mkdir -p $(DESTDIR)$(APPS) $(DESTDIR)$(UNITS)
-	sed 's|@BIN@|$(BIN)|' dist/loupe.desktop > $(DESTDIR)$(APPS)/loupe.desktop
-	sed 's|@BIN@|$(BIN)|' dist/loupe.service > $(DESTDIR)$(UNITS)/loupe.service
+	install -d $(DESTDIR)$(APPS) $(DESTDIR)$(UNITS)
+	bin_esc=$$(printf '%s' '$(BIN)' | sed 's/[&|\\]/\\&/g'); \
+	sed "s|@BIN@|$$bin_esc|g" dist/loupe.desktop > $(DESTDIR)$(APPS)/loupe.desktop && \
+	sed "s|@BIN@|$$bin_esc|g" dist/loupe.service > $(DESTDIR)$(UNITS)/loupe.service && \
+	chmod 644 $(DESTDIR)$(APPS)/loupe.desktop $(DESTDIR)$(UNITS)/loupe.service
 
 # Full-screen capture time, installed loupe vs Spectacle: make bench RUNS=10
 bench:

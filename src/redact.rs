@@ -4,12 +4,17 @@ use crate::markup::Crop;
 use image::RgbaImage;
 
 /// Word boxes (absolute image pixels, padded) in `crop` that look like secrets or identifiers.
-pub fn find(img: &RgbaImage, crop: Crop) -> Result<Vec<Crop>, Box<dyn std::error::Error>> {
+pub fn find(img: &RgbaImage, crop: Crop, langs: Option<&str>) -> Result<Vec<Crop>, Box<dyn std::error::Error>> {
     let (x, y, w, h) = crop;
     let region = image::imageops::crop_imm(img, x, y, w, h).to_image();
     let g = crate::ocr_prep(&region); // 2x upscale: boxes come back in doubled pixels
     let png = crate::encode_png(&g, g.width(), g.height(), image::ExtendedColorType::L8)?;
-    let tsv = crate::pipe_through("tesseract", &["stdin", "stdout", "--dpi", "300", "tsv"], &png)?;
+    let mut args = vec!["stdin", "stdout", "--dpi", "300"];
+    if let Some(l) = langs {
+        args.extend(["-l", l]);
+    }
+    args.push("tsv");
+    let tsv = crate::pipe_through("tesseract", &args, &png)?;
     Ok(words(&String::from_utf8_lossy(&tsv))
         .filter(|(_, word)| sensitive(word))
         .filter_map(|(b, _)| word_box(crop, b))
@@ -34,10 +39,38 @@ fn words(tsv: &str) -> impl Iterator<Item = ((u32, u32, u32, u32), &str)> {
     })
 }
 
-pub fn sensitive(word: &str) -> bool {
+fn trim_word(word: &str) -> &str {
     let w = word.trim_matches(|c: char| "()[]{}<>\"'`,;!?".contains(c));
-    let w = w.strip_suffix('.').unwrap_or(w);
+    w.strip_suffix('.').unwrap_or(w)
+}
+
+pub fn sensitive(word: &str) -> bool {
+    let w = trim_word(word);
+    if sensitive_atom(w) || url_creds(w) {
+        return true;
+    }
+    if let Some((k, v)) = w.split_once('=') && !k.is_empty() && !v.is_empty() && sensitive_atom(trim_word(v)) {
+        return true;
+    }
+    if let Some((k, v)) = w.split_once(':')
+        && !k.is_empty()
+        && !v.is_empty()
+        && k.chars().all(|c| c.is_ascii_alphanumeric() || "_-".contains(c))
+        && sensitive_atom(trim_word(v))
+    {
+        return true;
+    }
+    false
+}
+
+fn sensitive_atom(w: &str) -> bool {
     email(w) || ipv4(w) || ipv6(w) || token(w)
+}
+
+fn url_creds(w: &str) -> bool {
+    let Some((_, rest)) = w.split_once("://") else { return false };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    authority.split_once('@').is_some_and(|(user, host)| !user.is_empty() && !host.is_empty())
 }
 
 fn email(w: &str) -> bool {
@@ -59,8 +92,15 @@ fn ipv6(w: &str) -> bool {
 /// API keys, hashes, base64 secrets, JWTs: long runs mixing letters and digits.
 fn token(w: &str) -> bool {
     let jwt = w.starts_with("eyJ") && w.matches('.').count() == 2;
+    let dotted = {
+        let parts: Vec<&str> = w.split('.').collect();
+        (2..=3).contains(&parts.len())
+            && parts.iter().all(|p| !p.is_empty())
+            && w.chars().all(|c| c.is_ascii_alphanumeric() || "_-+.=".contains(c))
+            && w.chars().filter(|c| c.is_ascii_digit()).count() >= 3
+    };
     w.len() >= 20
-        && (jwt || w.chars().all(|c| c.is_ascii_alphanumeric() || "_-+=/".contains(c)))
+        && (jwt || dotted || w.chars().all(|c| c.is_ascii_alphanumeric() || "_-+=/".contains(c)))
         && w.chars().any(|c| c.is_ascii_digit())
         && w.chars().any(|c| c.is_ascii_alphabetic())
 }
@@ -84,6 +124,11 @@ mod tests {
             "AKIAIOSFODNN7EXAMPLE",
             "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.dozjgNryP4J3jVmNHl0w5N",
             "d41d8cd98f00b204e9800998ecf8427e",
+            "token=ghp_1a2B3c4D5e6F7g8H9i0JkLmNoPqRsT",
+            "Authorization:eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.dozjgNryP4J3jVmNHl0w5N",
+            "SG.ab12CD34ef56.gh78IJ90kl12",
+            "https://admin:s3cr3t@internal/db",
+            "mail:alice@example.com",
         ] {
             assert!(sensitive(w), "{w}");
         }
@@ -91,7 +136,22 @@ mod tests {
 
     #[test]
     fn leaves_ordinary_words() {
-        for w in ["hello", "12:30:45", "v1.2.3", "1.2.3.4.5", "999.1.1.1", "@", "user@", "internationalization", "2026-12-21", "/usr/share/applications"] {
+        for w in [
+            "hello",
+            "12:30:45",
+            "v1.2.3",
+            "1.2.3.4.5",
+            "999.1.1.1",
+            "@",
+            "user@",
+            "internationalization",
+            "2026-12-21",
+            "/usr/share/applications",
+            "org.freedesktop.FileManager1",
+            "foo=bar",
+            "https://example.com/a/b",
+            "key:normalword",
+        ] {
             assert!(!sensitive(w), "{w}");
         }
     }
