@@ -76,7 +76,7 @@ pub fn dock(ctx: &egui::Context, bar: Rect, up: bool) -> Rect {
         .fixed_pos(at)
         .order(egui::Order::Foreground)
         .interactable(false)
-        .show(ctx, |ui| egui::Frame::popup(ui.style()).inner_margin(vec2(8., 4.)).show(ui, |ui| ui.label(hint)))
+        .show(ctx, |ui| egui::Frame::popup(ui.style()).inner_margin(vec2(8., 4.)).show(ui, |ui| ui.add(egui::Label::new(hint).extend())))
         .response
         .rect
 }
@@ -234,6 +234,28 @@ mod tests {
             }
         });
         out.textures_delta.clear(); // font atlas upload nobody applies here
+    }
+
+    /// A long hint after a short one stays on one line: an `Area` offers its content only last frame's width.
+    #[test]
+    fn dock_does_not_wrap_after_a_shorter_hint() {
+        let ctx = egui::Context::default();
+        let bar = Rect::from_min_size(pos2(10., 10.), vec2(600., 40.));
+        let show = |hint: &str| {
+            let mut r = Rect::NOTHING;
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    ui.ctx().data_mut(|d| d.insert_temp(hint_id(), hint.to_owned()));
+                    r = dock(ui.ctx(), bar, false);
+                });
+                out.textures_delta.clear();
+            }
+            r
+        };
+        let short = show("Pen (P)");
+        let long = show("Auto-redact emails, IPs, keys and tokens (R)");
+        assert_eq!(long.height(), short.height());
+        assert!(long.width() > short.width());
     }
 
     #[test]
