@@ -68,7 +68,7 @@ fn run(mode: &str, langs: Option<&str>, delay: u64) -> Res<()> {
         (RgbaImage::from_raw(shot.width, shot.height, shot.rgba).ok_or("capture size mismatch")?, None, Action::Save)
     } else if mode == "last" {
         let img = capture_rgba()?;
-        let saved = std::fs::read_to_string(runtime_file("loupe-last")).unwrap_or_default();
+        let saved = runtime_file("loupe-last").ok().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
         let (x, y, w, h) = parse_crop(&saved, img.dimensions()).ok_or("no previous region (select one first)")?;
         (image::imageops::crop_imm(&img, x, y, w, h).to_image(), None, Action::Save)
     } else {
@@ -204,15 +204,15 @@ pub fn select(gfx: &mut layer::Gfx, mode: &str) -> Res<Option<(RgbaImage, egui::
         return Ok(None);
     };
     let (x, y, w, h) = sel.crop;
-    if action_keeps_region(sel.action) {
-        let _ = std::fs::write(runtime_file("loupe-last"), format!("{x} {y} {w} {h}\n")); // for `loupe last`
+    if action_keeps_region(sel.action) && let Ok(p) = runtime_file("loupe-last") {
+        let _ = std::fs::write(p, format!("{x} {y} {w} {h}\n")); // for `loupe last`
     }
     let action = if sel.action == Action::Color { Action::Color } else { fixed.unwrap_or(sel.action) }; // C works in every mode
-    for r in sel.pixelate {
-        markup::pixelate(&mut img, r);
+    if !matches!(action, Action::Record | Action::Color) && !sel.pixelate.is_empty() {
+        markup::pixelate_all(&mut img, &sel.pixelate);
     }
     let mut img = image::imageops::crop_imm(&img, x, y, w, h).to_image();
-    if let Some(layer) = sel.marks {
+    if !matches!(action, Action::Record | Action::Color) && let Some(layer) = sel.marks {
         markup::blend_premul(&mut img, &layer);
     }
     Ok(Some((img, sel.at, action)))
@@ -229,10 +229,32 @@ fn parse_crop(s: &str, (sw, sh): (u32, u32)) -> Option<markup::Crop> {
     (w > 0 && h > 0 && x.checked_add(w)? <= sw && y.checked_add(h)? <= sh).then_some((x, y, w, h))
 }
 
-/// A file in `$XDG_RUNTIME_DIR` (per-user, cleared at logout), or /tmp without one.
-pub fn runtime_file(name: &str) -> std::path::PathBuf {
-    let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
-    std::path::Path::new(&dir).join(name)
+/// A file in `$XDG_RUNTIME_DIR` (per-user, cleared at logout), or a private 0700 per-UID folder under /tmp.
+pub fn runtime_file(name: &str) -> std::io::Result<std::path::PathBuf> {
+    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") && dir.starts_with('/') {
+        return Ok(std::path::Path::new(&dir).join(name));
+    }
+    let uid = unsafe { libc::geteuid() };
+    Ok(private_runtime_dir(std::path::Path::new("/tmp"), uid)?.join(name))
+}
+
+/// Creates or verifies a non-symlink 0700 directory `<base>/loupe-<uid>` owned by `uid`.
+fn private_runtime_dir(base: &std::path::Path, uid: u32) -> std::io::Result<std::path::PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let dir = base.join(format!("loupe-{uid}"));
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let meta = std::fs::symlink_metadata(&dir)?;
+    if !meta.file_type().is_dir() || meta.uid() != uid {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("{} is not a private directory owned by uid {uid}", dir.display())));
+    }
+    if meta.mode() & 0o777 != 0o700 {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(dir)
 }
 
 /// `$XDG_CONFIG_HOME/loupe/loupe.conf` (or ~/.config/...), empty if missing. Read per selection, so
@@ -278,21 +300,20 @@ fn encode_webp(img: &RgbaImage) -> Res<Vec<u8>> {
 
 /// The QR codes and barcodes zbar finds in a PNG, one per line.
 fn read_codes(png: &[u8]) -> Res<String> {
-    let out = Command::new("zbarimg")
+    let mut child = Command::new("zbarimg")
         .args(["--raw", "-q", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("zbarimg (install zbar): {e}"))
-        .and_then(|mut c| {
-            let written = c.stdin.take().unwrap().write_all(png); // stdin drops here: zbarimg reads to EOF
-            written.and_then(|_| c.wait_with_output()).map_err(|e| format!("zbarimg: {e}"))
-        })?;
+        .map_err(|e| format!("zbarimg (install zbar): {e}"))?;
+    let written = child.stdin.take().unwrap().write_all(png); // stdin drops here: zbarimg reads to EOF
+    let out = child.wait_with_output().map_err(|e| format!("zbarimg: {e}"))?;
     let text = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
     // zbarimg exits 4 when the image holds no code.
     if !out.status.success() || text.is_empty() {
         return Err("no QR code or barcode found".into());
     }
+    written.map_err(|e| format!("zbarimg: {e}"))?;
     Ok(text)
 }
 
@@ -322,11 +343,13 @@ fn run_with_stdin(cmd: &str, args: &[&str], input: &[u8], stdout: Stdio) -> Res<
         .stdout(stdout)
         .spawn()
         .map_err(|e| format!("{cmd}: {e}"))?;
-    child.stdin.take().unwrap().write_all(input)?;
+    let written = child.stdin.take().unwrap().write_all(input);
+    // Always reap the child even if write_all hit BrokenPipe (e.g. tesseract exited early in the daemon).
     let out = child.wait_with_output()?;
     if !out.status.success() {
         return Err(format!("{cmd} exited with {}", out.status).into());
     }
+    written?;
     Ok(out.stdout)
 }
 
@@ -426,5 +449,35 @@ mod tests {
         assert!(g.iter().all(|&v| v > 200));
         let light = RgbaImage::from_pixel(3, 2, image::Rgba([240, 240, 240, 255]));
         assert!(ocr_prep(&light).iter().all(|&v| v > 200));
+    }
+
+    #[test]
+    fn private_runtime_dir_enforces_0700_and_rejects_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let uid = unsafe { libc::geteuid() };
+        let base = std::env::temp_dir().join(format!("loupe-rt-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = private_runtime_dir(&base, uid).unwrap();
+        assert_eq!(std::fs::symlink_metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        // Relaxed perms are tightened back to 0700.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        private_runtime_dir(&base, uid).unwrap();
+        assert_eq!(std::fs::symlink_metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        // Symlink at the target path is rejected.
+        std::fs::remove_dir(&dir).unwrap();
+        let target = base.join("target");
+        std::fs::create_dir(&target).unwrap();
+        symlink(&target, &dir).unwrap();
+        assert!(private_runtime_dir(&base, uid).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn run_with_stdin_reports_exit_status_on_early_exit() {
+        // Large payload exceeds pipe buffer so write_all hits BrokenPipe against a failing child.
+        let big = vec![b'x'; 256 * 1024];
+        let err = run_with_stdin("sh", &["-c", "exit 7"], &big, Stdio::piped()).unwrap_err().to_string();
+        assert!(err.contains("exited with"), "unexpected error: {err}");
     }
 }

@@ -4,21 +4,25 @@ use crate::markup::Crop;
 use image::RgbaImage;
 
 /// Word boxes (absolute image pixels, padded) in `crop` that look like secrets or identifiers.
-pub fn find(img: &RgbaImage, (x, y, w, h): Crop) -> Result<Vec<Crop>, Box<dyn std::error::Error>> {
+pub fn find(img: &RgbaImage, crop: Crop) -> Result<Vec<Crop>, Box<dyn std::error::Error>> {
+    let (x, y, w, h) = crop;
     let region = image::imageops::crop_imm(img, x, y, w, h).to_image();
     let g = crate::ocr_prep(&region); // 2x upscale: boxes come back in doubled pixels
     let png = crate::encode_png(&g, g.width(), g.height(), image::ExtendedColorType::L8)?;
     let tsv = crate::pipe_through("tesseract", &["stdin", "stdout", "--dpi", "300", "tsv"], &png)?;
-    const PAD: u32 = 3;
     Ok(words(&String::from_utf8_lossy(&tsv))
         .filter(|(_, word)| sensitive(word))
-        .map(|((l, t, bw, bh), _)| {
-            let (x0, y0) = ((l / 2).saturating_sub(PAD), (t / 2).saturating_sub(PAD));
-            let (x1, y1) = (((l + bw).div_ceil(2) + PAD).min(w), ((t + bh).div_ceil(2) + PAD).min(h));
-            (x + x0, y + y0, x1 - x0, y1 - y0)
-        })
-        .filter(|&(_, _, bw, bh)| bw > 0 && bh > 0)
+        .filter_map(|(b, _)| word_box(crop, b))
         .collect())
+}
+
+/// Maps a 2x-upscaled OCR word box into padded absolute image pixels clamped to `crop`.
+fn word_box((x, y, w, h): Crop, (l, t, bw, bh): (u32, u32, u32, u32)) -> Option<Crop> {
+    const PAD: u32 = 3;
+    let (x0, y0) = ((l / 2).saturating_sub(PAD), (t / 2).saturating_sub(PAD));
+    let (x1, y1) = (l.saturating_add(bw).div_ceil(2).saturating_add(PAD).min(w), t.saturating_add(bh).div_ceil(2).saturating_add(PAD).min(h));
+    let (rw, rh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+    (rw > 0 && rh > 0).then_some((x + x0, y + y0, rw, rh))
 }
 
 /// Word-level rows of tesseract TSV: (left, top, width, height) and text.
@@ -100,5 +104,13 @@ mod tests {
                    5\t1\t1\t1\t1\t2\t130\t12\t90\t28\t91.0\ta@b.io\n";
         let w: Vec<_> = words(tsv).collect();
         assert_eq!(w, [((20, 12, 100, 28), "key:"), ((130, 12, 90, 28), "a@b.io")]);
+    }
+
+    #[test]
+    fn word_box_clamps_and_never_underflows() {
+        assert_eq!(word_box((10, 20, 100, 50), (20, 10, 40, 20)), Some((17, 22, 26, 16)));
+        // Past the right/bottom edge of crop: must return None instead of panicking on underflow.
+        assert_eq!(word_box((10, 20, 100, 50), (300, 10, 20, 20)), None);
+        assert_eq!(word_box((10, 20, 100, 50), (10, 200, 20, 20)), None);
     }
 }

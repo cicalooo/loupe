@@ -10,7 +10,7 @@ use crate::layer::Gfx;
 use crate::overlay::Action;
 use egui::{pos2, vec2, Rect};
 use image::RgbaImage;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -18,20 +18,31 @@ use std::path::PathBuf;
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 type Picked = Option<(RgbaImage, Rect, Action)>;
 
-fn socket() -> PathBuf {
+const MAX_IMAGE_BYTES: usize = 512 * 1024 * 1024; // covers dual-8K RGBA while bounding untrusted headers
+
+fn socket() -> std::io::Result<PathBuf> {
     crate::runtime_file("loupe.sock")
 }
 
 pub fn serve() -> Res<()> {
-    let path = socket();
+    use std::os::unix::fs::PermissionsExt;
+    let path = socket()?;
+    if UnixStream::connect(&path).is_ok() {
+        return Err(format!("loupe daemon is already running on {}", path.display()).into());
+    }
     let _ = std::fs::remove_file(&path); // left by a previous instance that died
     let listener = UnixListener::bind(&path)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     let mut gfx = Gfx::new()?;
     eprintln!("loupe daemon ready on {}", path.display());
     for conn in listener.incoming() {
-        let mut conn = conn?;
+        let Ok(mut conn) = conn else { continue };
+        let _ = conn.set_read_timeout(Some(std::time::Duration::from_secs(2)));
         let mut mode = String::new();
-        BufReader::new(&conn).read_line(&mut mode)?;
+        if BufReader::new(&conn).take(64).read_line(&mut mode).is_err() {
+            continue; // client disconnected or timed out before sending a mode
+        }
+        let _ = conn.set_read_timeout(None);
         let mode = mode.trim();
         if !matches!(mode, "region" | "annotate" | "ocr" | "pin" | "record" | "color" | "qr") {
             let _ = writeln!(conn, "error unknown mode {mode:?}");
@@ -49,7 +60,8 @@ pub fn serve() -> Res<()> {
 
 /// Asks a running daemon to capture and select. Ok(None) when no daemon is listening.
 pub fn request(mode: &str) -> Res<Option<Picked>> {
-    let Ok(mut s) = UnixStream::connect(socket()) else { return Ok(None) };
+    let Ok(path) = socket() else { return Ok(None) };
+    let Ok(mut s) = UnixStream::connect(path) else { return Ok(None) };
     writeln!(s, "{mode}")?;
     Ok(Some(read_reply(&mut BufReader::new(s))?))
 }
@@ -74,12 +86,22 @@ fn read_reply(r: &mut impl BufRead) -> Res<Picked> {
         (Some("cancel"), _) => Ok(None),
         (Some("error"), msg) => Err(format!("daemon: {}", msg.unwrap_or("unknown error")).into()),
         (Some("ok"), Some(rest)) => {
-            let (action, rest) = rest.split_once(' ').ok_or_else(|| format!("bad daemon header {line:?}"))?;
+            let parts: Vec<&str> = rest.split(' ').collect();
+            let [action, ws, hs, xs, ys, aws, ahs] = parts[..] else {
+                return Err(format!("bad daemon header {line:?}").into());
+            };
             let action = Action::from_name(action).ok_or_else(|| format!("bad daemon action {action:?}"))?;
-            let n: Vec<f32> = rest.split(' ').map(str::parse).collect::<Result<_, _>>()?;
-            let [w, h, x, y, aw, ah] = n[..] else { return Err(format!("bad daemon header {line:?}").into()) };
-            let (w, h) = (w as u32, h as u32);
-            let mut raw = vec![0; (w as usize) * (h as usize) * 4];
+            let (w, h): (u32, u32) = (ws.parse()?, hs.parse()?);
+            let [x, y, aw, ah]: [f32; 4] = [xs.parse()?, ys.parse()?, aws.parse()?, ahs.parse()?];
+            if ![x, y, aw, ah].iter().all(|v| v.is_finite()) {
+                return Err(format!("bad daemon rect {line:?}").into());
+            }
+            let len = (w as usize)
+                .checked_mul(h as usize)
+                .and_then(|n| n.checked_mul(4))
+                .filter(|&n| n > 0 && n <= MAX_IMAGE_BYTES)
+                .ok_or_else(|| format!("bad daemon image size {w}x{h}"))?;
+            let mut raw = vec![0; len];
             r.read_exact(&mut raw)?;
             let img = RgbaImage::from_raw(w, h, raw).ok_or("bad daemon image")?;
             Ok(Some((img, Rect::from_min_size(pos2(x, y), vec2(aw, ah)), action)))
@@ -110,8 +132,17 @@ mod tests {
         let mut buf = Vec::new();
         write_reply(&mut buf, Err("no\ncapture".into())).unwrap();
         assert_eq!(read_reply(&mut &buf[..]).unwrap_err().to_string(), "daemon: no capture");
-        assert!(read_reply(&mut &b"ok 1 1\n"[..]).is_err());
-        assert!(read_reply(&mut &b"ok save 1 1\n"[..]).is_err());
-        assert!(read_reply(&mut &b"ok bogus 1 1 0 0 1 1\n"[..]).is_err());
+        for bad in [
+            "ok 1 1\n",
+            "ok save 1 1\n",
+            "ok bogus 1 1 0 0 1 1\n",
+            "ok save 0 1 0 0 1 1\n",
+            "ok save -1 1 0 0 1 1\n",
+            "ok save NaN 1 0 0 1 1\n",
+            "ok save 1 1 NaN 0 1 1\n",
+            "ok save 100000 100000 0 0 1 1\n",
+        ] {
+            assert!(read_reply(&mut bad.as_bytes()).is_err(), "{bad:?}");
+        }
     }
 }

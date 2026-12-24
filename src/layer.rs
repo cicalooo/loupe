@@ -208,8 +208,14 @@ impl Gfx {
 
             let (egl, display) = (&self.egl, self.display);
             let wl_egl = wayland_egl::WlEglSurface::new(wl_surface.id(), px[0] as i32, px[1] as i32)?;
-            let egl_surface = unsafe { egl.create_window_surface(display, self.config, wl_egl.ptr() as egl::NativeWindowType, None)? };
-            egl.make_current(display, Some(egl_surface), Some(egl_surface), Some(self.context))?;
+            // Declared after wl_egl so it always unbinds and destroys egl_surface before wl_egl drops, even on early `?`.
+            let egl_surface = EglSurfaceGuard {
+                egl,
+                display,
+                context: self.context,
+                surface: unsafe { egl.create_window_surface(display, self.config, wl_egl.ptr() as egl::NativeWindowType, None)? },
+            };
+            egl.make_current(display, Some(egl_surface.surface), Some(egl_surface.surface), Some(self.context))?;
 
             let ctx = &self.ctx;
             let assets = setup(ctx);
@@ -260,14 +266,13 @@ impl Gfx {
                     pixels = Some(read_pixels(self.painter.gl(), px[1], r));
                     break; // never swapped: the readback frame is not shown
                 }
-                egl.swap_buffers(display, egl_surface)?;
+                egl.swap_buffers(display, egl_surface.surface)?;
                 let delay = out.viewport_output.get(&ViewportId::ROOT).map_or(std::time::Duration::MAX, |v| v.repaint_delay);
                 repaint = delay.is_zero();
                 deadline = std::time::Instant::now().checked_add(delay);
             }
             drop(assets); // free this surface's textures (applied on the next run's first frame)
-            egl.make_current(display, None, None, Some(self.context))?;
-            egl.destroy_surface(display, egl_surface)?;
+            drop(egl_surface);
             Ok(pixels)
         })();
 
@@ -276,6 +281,20 @@ impl Gfx {
         self.st.layer = None;
         self.conn.roundtrip()?;
         result
+    }
+}
+
+struct EglSurfaceGuard<'a> {
+    egl: &'a egl::Instance<egl::Static>,
+    display: egl::Display,
+    context: egl::Context,
+    surface: egl::Surface,
+}
+
+impl Drop for EglSurfaceGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.egl.make_current(self.display, None, None, Some(self.context));
+        let _ = self.egl.destroy_surface(self.display, self.surface);
     }
 }
 
@@ -298,17 +317,31 @@ fn dispatch_until(queue: &mut EventQueue<State>, st: &mut State, timeout: Option
         return Ok(());
     }
     if let Some(guard) = queue.prepare_read() {
+        use smithay_client_toolkit::reexports::client::backend::WaylandError;
+        use std::io::ErrorKind;
         use std::os::fd::AsRawFd;
         let pfd = |fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
         // fd -1 is ignored by poll, so an unset watch costs nothing.
         let mut fds = [pfd(guard.connection_fd().as_raw_fd()), pfd(watch.unwrap_or(-1))];
         let ms = timeout.map_or(-1, |t| t.as_millis().min(i32::MAX as u128) as i32);
-        if unsafe { libc::poll(fds.as_mut_ptr(), 2, ms) } > 0 {
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, ms) };
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != ErrorKind::Interrupted {
+                return Err(err.into());
+            }
+            return Ok(()); // EINTR (e.g. SIGINT during recording): let the caller re-check state
+        }
+        if ready > 0 {
             if fds[1].revents != 0 {
                 st.closed = true;
                 return Ok(()); // dropping the guard cancels the read
             }
-            guard.read()?;
+            match guard.read() {
+                Ok(_) => {}
+                Err(WaylandError::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                Err(e) => return Err(e.into()),
+            }
         } // timed out: dropping the guard cancels the read
     }
     queue.dispatch_pending(st)?;
@@ -318,13 +351,13 @@ fn dispatch_until(queue: &mut EventQueue<State>, st: &mut State, timeout: Option
 /// Reads the back buffer's `[x, y, w, h]` (top-left origin) as top-row-first RGBA.
 fn read_pixels(gl: &glow::Context, fb_height: u32, [x, y, w, h]: [u32; 4]) -> Vec<u8> {
     use glow::HasContext;
-    let mut buf = vec![0u8; (w * h * 4) as usize];
+    let Some(gl_y) = fb_height.checked_sub(y).and_then(|v| v.checked_sub(h)) else { return Vec::new() };
+    let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
     unsafe {
         gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
-        let gl_y = (fb_height - y - h) as i32; // GL rows count from the bottom
-        gl.read_pixels(x as i32, gl_y, w as i32, h as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut buf)));
+        gl.read_pixels(x as i32, gl_y as i32, w as i32, h as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut buf)));
     }
-    let row = (w * 4) as usize;
+    let row = (w as usize) * 4;
     buf.chunks_exact(row).rev().flatten().copied().collect()
 }
 

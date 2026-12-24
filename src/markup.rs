@@ -33,13 +33,21 @@ pub fn mosaic(img: &RgbaImage, (x, y, w, h): Crop) -> (u32, u32, Vec<u8>) {
 }
 
 /// Replaces `r` with its mosaic.
+#[cfg(test)]
 pub fn pixelate(img: &mut RgbaImage, r: Crop) {
-    let (cols, _, cells) = mosaic(img, r);
-    let (x, y, w, h) = r;
-    for py in y..y + h {
-        for px in x..x + w {
-            let i = ((((py - y) / BLOCK) * cols + (px - x) / BLOCK) * 4) as usize;
-            img.put_pixel(px, py, image::Rgba([cells[i], cells[i + 1], cells[i + 2], cells[i + 3]]));
+    pixelate_all(img, &[r]);
+}
+
+/// Replaces every rect in `rects` with its mosaic, all sampled from `img` before any writes so
+/// overlapping regions match the preview instead of re-averaging earlier mosaics.
+pub fn pixelate_all(img: &mut RgbaImage, rects: &[Crop]) {
+    let mosaics: Vec<_> = rects.iter().map(|&r| (r, mosaic(img, r))).collect();
+    for ((x, y, w, h), (cols, _, cells)) in mosaics {
+        for py in y..y + h {
+            for px in x..x + w {
+                let i = ((((py - y) / BLOCK) * cols + (px - x) / BLOCK) * 4) as usize;
+                img.put_pixel(px, py, image::Rgba([cells[i], cells[i + 1], cells[i + 2], cells[i + 3]]));
+            }
         }
     }
 }
@@ -67,6 +75,15 @@ mod tests {
         assert_eq!(img.get_pixel(12, 0).0, [120, 0, 0, 255]); // partial cell = itself
         assert_eq!(img.get_pixel(13, 0).0, [130, 0, 0, 255]); // outside rect
         assert_eq!(img.get_pixel(5, 1).0, [50, 0, 0, 255]); // outside rect
+    }
+
+    #[test]
+    fn overlapping_pixelate_samples_original_pixels() {
+        let orig = RgbaImage::from_fn(20, 1, |x, _| image::Rgba([if x < 12 { 0 } else { 200 }, 0, 0, 255]));
+        let mut img = orig.clone();
+        let expected_second = mosaic(&orig, (6, 0, 12, 1)).2;
+        pixelate_all(&mut img, &[(0, 0, 14, 1), (6, 0, 12, 1)]);
+        assert_eq!(img.get_pixel(10, 0).0, [expected_second[0], expected_second[1], expected_second[2], expected_second[3]]);
     }
 
     #[test]

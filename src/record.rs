@@ -56,20 +56,28 @@ impl Options {
     }
 }
 
-fn pidfile() -> PathBuf {
+fn pidfile() -> std::io::Result<PathBuf> {
     crate::runtime_file("loupe-record.pid")
+}
+
+fn send_sigint(pid: libc::pid_t) -> bool {
+    pid > 0 && unsafe { libc::kill(pid, libc::SIGINT) == 0 }
 }
 
 /// If a recording is running, ask it to finish (its SIGINT handler stops it like the Stop button).
 /// Returns whether one was running.
 pub fn stop_running() -> bool {
-    let Ok(pid) = std::fs::read_to_string(pidfile()) else { return false };
-    let pid = pid.trim();
+    let Ok(path) = pidfile() else { return false };
+    let Ok(pid_str) = std::fs::read_to_string(&path) else { return false };
+    let pid_str = pid_str.trim();
     // PIDs get reused: only signal it if it is still a loupe.
-    if pid != std::process::id().to_string() && std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim() == "loupe") {
-        return Command::new("kill").args(["-INT", pid]).status().is_ok_and(|s| s.success());
+    if let Ok(pid) = pid_str.parse::<libc::pid_t>()
+        && pid != std::process::id() as libc::pid_t
+        && std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim() == "loupe")
+    {
+        return send_sigint(pid);
     }
-    let _ = std::fs::remove_file(pidfile());
+    let _ = std::fs::remove_file(path);
     false
 }
 
@@ -82,9 +90,20 @@ const GIF: u8 = 3;
 /// The recording UI, warmed up on its own thread while the user is still selecting so the dim
 /// carries straight over from the selection overlay.
 pub struct Spotlight {
-    region: mpsc::Sender<(egui::Rect, f32)>,
+    region: Option<mpsc::Sender<(egui::Rect, f32)>>,
     action: Arc<AtomicU8>,
     paused: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Spotlight {
+    fn drop(&mut self) {
+        let _ = self.action.compare_exchange(RUNNING, CANCEL, Ordering::Relaxed, Ordering::Relaxed);
+        self.region.take(); // unblock a thread still waiting in rx.recv()
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 pub fn prepare() -> Spotlight {
@@ -92,14 +111,14 @@ pub fn prepare() -> Spotlight {
     let action = Arc::new(AtomicU8::new(RUNNING));
     let paused = Arc::new(AtomicBool::new(false));
     let (act, pause) = (action.clone(), paused.clone());
-    std::thread::spawn(move || {
+    let thread = std::thread::spawn(move || {
         let gfx = Gfx::new(); // ~80 ms on NVIDIA; overlaps with the selection
         let Ok((at, scale)) = rx.recv() else { return };
         if let Err(e) = gfx.and_then(|mut gfx| show_spotlight(&mut gfx, at, scale, &act, &pause)) {
             eprintln!("loupe: recording UI: {e} (run loupe record again to stop)");
         }
     });
-    Spotlight { region, action, paused }
+    Spotlight { region: Some(region), action, paused, thread: Some(thread) }
 }
 
 /// Set by SIGINT: another `loupe record` (or Ctrl+C) asks this one to stop.
@@ -113,19 +132,25 @@ extern "C" fn on_sigint(_: libc::c_int) {
 /// or another `loupe record`.
 // shortcut: assumes the captured output sits at the compositor origin (single monitor); add the
 // output's logical position when multi-monitor capture lands.
-pub fn start(ui: Spotlight, at: egui::Rect, scale: f32, out: &Path, opts: &Options) -> Res<()> {
-    let _ = ui.region.send((at, scale));
+pub fn start(mut ui: Spotlight, at: egui::Rect, scale: f32, out: &Path, opts: &Options) -> Res<()> {
     let stream = Stream::open(at, scale, opts.cursor)?;
+    if let Some(tx) = ui.region.take() {
+        let _ = tx.send((at, scale));
+    }
+    STOP_SIGNAL.store(false, Ordering::Relaxed);
     unsafe { libc::signal(libc::SIGINT, on_sigint as *const () as libc::sighandler_t) };
-    std::fs::write(pidfile(), std::process::id().to_string())?;
+    let pid_path = pidfile()?;
+    std::fs::write(&pid_path, std::process::id().to_string())?;
 
     let parts = record_parts(&ui, &stream, out, opts);
-    let _ = std::fs::remove_file(pidfile());
+    let _ = std::fs::remove_file(&pid_path);
     drop(stream);
+    let wanted = ui.action.load(Ordering::Relaxed);
+    drop(ui); // unmap spotlight and join its EGL thread before ffmpeg or process exit
     let Some(parts) = parts? else { return Ok(()) }; // cancelled
     join_parts(&parts, out)?;
     let gif = out.with_extension("gif");
-    let saved = if ui.action.load(Ordering::Relaxed) == GIF {
+    let saved = if wanted == GIF {
         to_gif(out, &gif)?;
         std::fs::remove_file(out)?;
         gif.as_path()
@@ -138,17 +163,21 @@ pub fn start(ui: Spotlight, at: egui::Rect, scale: f32, out: &Path, opts: &Optio
     Ok(())
 }
 
-/// MP4 → GIF at 15 fps with a per-clip palette (palettegen/paletteuse keeps UI text crisp; the
-/// default 256-colour web palette smears it). Only changed rectangles are re-dithered between frames.
+/// Total recorded time: previously banked segments plus the currently running segment, if any.
+fn recorded_duration(banked: std::time::Duration, segment_start: Option<std::time::Instant>, now: std::time::Instant) -> std::time::Duration {
+    banked + segment_start.map_or(std::time::Duration::ZERO, |t| now.saturating_duration_since(t))
+}
+
 /// Records `stream` into MP4 segments next to `out` until the spotlight says stop or cancel: the
 /// segments, or None if cancelled.
 fn record_parts(ui: &Spotlight, stream: &Stream, out: &Path, opts: &Options) -> Res<Option<Vec<PathBuf>>> {
     // Pausing ends the current segment (SIGINT makes `gst-launch -e` finish its MP4); resuming
     // starts the next one on the same stream. Stop joins them.
     let (mut parts, mut child, mut signalled) = (Vec::<PathBuf>::new(), None::<std::process::Child>, false);
-    let (mut recorded, mut segment_start) = (std::time::Duration::ZERO, std::time::Instant::now());
+    let (mut recorded, mut segment_start) = (std::time::Duration::ZERO, None::<std::time::Instant>);
     let result = loop {
-        if STOP_SIGNAL.load(Ordering::Relaxed) || opts.max_secs.is_some_and(|m| (recorded + segment_start.elapsed()).as_secs() >= m) {
+        let elapsed = recorded_duration(recorded, segment_start, std::time::Instant::now());
+        if STOP_SIGNAL.load(Ordering::Relaxed) || opts.max_secs.is_some_and(|m| elapsed.as_secs() >= m) {
             let _ = ui.action.compare_exchange(RUNNING, STOP, Ordering::Relaxed, Ordering::Relaxed); // also closes the spotlight
         }
         let finishing = ui.action.load(Ordering::Relaxed) != RUNNING;
@@ -157,7 +186,9 @@ fn record_parts(ui: &Spotlight, stream: &Stream, out: &Path, opts: &Options) -> 
             Some(c) => match c.try_wait() {
                 Ok(Some(status)) => {
                     (child, signalled) = (None, false);
-                    recorded += segment_start.elapsed();
+                    if let Some(t) = segment_start.take() {
+                        recorded += t.elapsed();
+                    }
                     if !status.success() {
                         break Err("gst-launch-1.0 failed (see its error above)".into());
                     }
@@ -166,7 +197,7 @@ fn record_parts(ui: &Spotlight, stream: &Stream, out: &Path, opts: &Options) -> 
                     }
                 }
                 Ok(None) if (finishing || pause) && !signalled => {
-                    signalled = Command::new("kill").args(["-INT", &c.id().to_string()]).status().is_ok_and(|s| s.success());
+                    signalled = send_sigint(c.id() as libc::pid_t);
                 }
                 Ok(None) => {}
                 Err(e) => break Err(e.into()),
@@ -175,7 +206,7 @@ fn record_parts(ui: &Spotlight, stream: &Stream, out: &Path, opts: &Options) -> 
             None if !pause => {
                 let part = out.with_extension(format!("part{}.mp4", parts.len()));
                 match Command::new("gst-launch-1.0").args(pipeline(stream, &part, opts)).spawn() {
-                    Ok(c) => (child, segment_start) = (Some(c), std::time::Instant::now()),
+                    Ok(c) => (child, segment_start) = (Some(c), Some(std::time::Instant::now())),
                     Err(e) => break Err(format!("gst-launch-1.0: {e}").into()),
                 }
                 parts.push(part);
@@ -195,6 +226,9 @@ fn record_parts(ui: &Spotlight, stream: &Stream, out: &Path, opts: &Options) -> 
 
 /// Moves a single segment to `out`, or joins several losslessly with ffmpeg's concat demuxer.
 fn join_parts(parts: &[PathBuf], out: &Path) -> Res<()> {
+    if parts.is_empty() {
+        return Err("no recording captured".into());
+    }
     if let [one] = parts {
         return Ok(std::fs::rename(one, out)?);
     }
@@ -212,6 +246,8 @@ fn join_parts(parts: &[PathBuf], out: &Path) -> Res<()> {
     Ok(())
 }
 
+/// MP4 → GIF at 15 fps with a per-clip palette (palettegen/paletteuse keeps UI text crisp; the
+/// default 256-colour web palette smears it). Only changed rectangles are re-dithered between frames.
 fn to_gif(mp4: &Path, gif: &Path) -> Res<()> {
     let filter = "fps=15,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle";
     let mut cmd = Command::new("ffmpeg");
@@ -487,7 +523,7 @@ mod tests {
         let stream = Stream::open(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320., 180.)), 1., true).unwrap();
         let out = std::env::temp_dir().join(format!("loupe-pause-{}.mp4", std::process::id()));
         let (region, _) = mpsc::channel();
-        let ui = Spotlight { region, action: Arc::new(AtomicU8::new(RUNNING)), paused: Arc::new(AtomicBool::new(false)) };
+        let ui = Spotlight { region: Some(region), action: Arc::new(AtomicU8::new(RUNNING)), paused: Arc::new(AtomicBool::new(false)), thread: None };
         let (action, paused) = (ui.action.clone(), ui.paused.clone());
         std::thread::spawn(move || {
             let ms = |n| std::thread::sleep(std::time::Duration::from_millis(n));
@@ -606,5 +642,19 @@ mod tests {
     fn even_sizes_and_file_uris() {
         assert_eq!((even(101.), even(100.4), even(0.)), (100, 100, 2));
         assert_eq!(file_uri(Path::new("/h/My Videos/a#1.mp4")), "file:///h/My%20Videos/a%231.mp4");
+    }
+
+    #[test]
+    fn recorded_duration_excludes_paused_time() {
+        let s = std::time::Duration::from_secs;
+        let t0 = std::time::Instant::now();
+        assert_eq!(recorded_duration(s(35), None, t0 + s(100)), s(35)); // paused: banked only, not double-counted
+        assert_eq!(recorded_duration(s(35), Some(t0), t0 + s(10)), s(45)); // resumed: banked + active segment
+    }
+
+    #[test]
+    fn join_parts_rejects_empty_recording() {
+        let out = std::env::temp_dir().join("loupe-empty-join.mp4");
+        assert_eq!(join_parts(&[], &out).unwrap_err().to_string(), "no recording captured");
     }
 }

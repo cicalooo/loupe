@@ -333,13 +333,11 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool, pick: bool) 
             if finishing {
                 // Readback frame: only vector marks on transparent; pixelation is applied on the CPU.
                 marks.list.iter().filter(|m| !matches!(m, Mark::Pixelate(..))).for_each(|m| draw(&p, m));
-                let (x, y, w, h) = result.unwrap();
+                let Some((x, y, w, h)) = result else { return Step::Done };
                 return if marks.list.iter().any(|m| !matches!(m, Mark::Pixelate(..))) { Step::Capture([x, y, w, h]) } else { Step::Done };
             }
-            if key(Key::Escape) && (std::mem::take(&mut styling) || picked.take().is_some()) {
-                return Step::Continue; // Esc closes the style panel, then drops the picked mark, before cancelling
-            }
-            if key(Key::Escape) && typing.take().is_none() {
+            // Esc closes the style panel, drops the picked mark, or discards typing — while still painting this frame.
+            if key(Key::Escape) && !std::mem::take(&mut styling) && picked.take().is_none() && typing.take().is_none() {
                 result = None;
                 return Step::Done;
             }
@@ -465,7 +463,7 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool, pick: bool) 
                 let q = now.unwrap();
                 match tool {
                     Tool::Number => {
-                        let n = marks.list.iter().filter(|m| matches!(m, Mark::Number(..))).count() + 1;
+                        let n = next_number(&marks.list);
                         marks.edit().push(Mark::Number(q, n, style));
                     }
                     Tool::Text => typing = Some((q, String::new())),
@@ -483,7 +481,11 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool, pick: bool) 
                 }
             }
             if let (Some((i, last, moved)), Some(q)) = (moving, now) {
-                let d = s.clamp(q) - last;
+                let raw = s.clamp(q) - last;
+                let d = match marks.list[i] {
+                    Mark::Pixelate(_, r, _) => clamp_translate(r, raw, screen),
+                    _ => raw,
+                };
                 if d != Vec2::ZERO {
                     if !moved {
                         marks.edit(); // one undo step per drag
@@ -498,6 +500,15 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool, pick: bool) 
             {
                 stroke.push(b);
             }
+            let sync_pixelate = |moving: Option<(usize, Pos2, bool)>, marks: &mut Marks, ctx: &egui::Context| {
+                if let Some((i, _, true)) = moving
+                    && let Some(Mark::Pixelate(_, r, _)) = marks.list.get(i).cloned()
+                    && let Some(c) = to_px(r)
+                {
+                    // A moved mosaic pixelates what is under it now.
+                    marks.list[i] = mosaic_mark(ctx, img, c, to_pt(c));
+                }
+            };
             if released {
                 if let Some((a, b)) = live {
                     let r = Rect::from_two_pos(a, b);
@@ -517,14 +528,7 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool, pick: bool) 
                         _ => {}
                     }
                 }
-                if let Some((i, _, true)) = moving
-                    && let Mark::Pixelate(_, r, _) = marks.list[i]
-                {
-                    // A moved mosaic pixelates what is under it now.
-                    if let Some(c) = to_px(r) {
-                        marks.list[i] = mosaic_mark(ui.ctx(), img, c, to_pt(c));
-                    }
-                }
+                sync_pixelate(moving, &mut marks, ui.ctx());
                 drag = None;
                 moving = None;
             }
@@ -640,11 +644,18 @@ pub fn select(gfx: &mut layer::Gfx, img: &RgbaImage, instant: bool, pick: bool) 
             }
             if let Some(a) = done {
                 commit(&mut typing, &mut marks, style);
-                result = to_px(s);
-                placed = s;
-                action = a;
-                finishing = true;
-                ui.ctx().request_repaint(); // the next frame is the transparent readback
+                sync_pixelate(moving.take(), &mut marks, ui.ctx());
+                if let Some(crop) = to_px(s) {
+                    result = Some(crop);
+                    placed = s;
+                    action = a;
+                    let has_vectors = a != Action::Record && marks.list.iter().any(|m| !matches!(m, Mark::Pixelate(..)));
+                    if !has_vectors {
+                        return Step::Done;
+                    }
+                    finishing = true;
+                    ui.ctx().request_repaint(); // the next frame is the transparent readback
+                }
             }
             Step::Continue
         },
@@ -817,8 +828,18 @@ pub fn outside(screen: Rect, s: Rect) -> [Rect; 4] {
     ]
 }
 
-/// Maps a selection in logical points (relative to the image's top-left) to a clamped pixel crop.
-/// `scale` is image pixels per point, so fractional scaling and native-resolution captures line up.
+fn next_number(marks: &[Mark]) -> usize {
+    marks.iter().filter_map(|m| if let Mark::Number(_, n, _) = m { Some(*n) } else { None }).max().unwrap_or(0) + 1
+}
+
+/// Clamps translation `d` so `r.translate(d)` stays inside `bounds` (when `r` fits inside `bounds`).
+fn clamp_translate(r: Rect, d: Vec2, bounds: Rect) -> Vec2 {
+    vec2(
+        d.x.clamp((bounds.min.x - r.min.x).min(0.), (bounds.max.x - r.max.x).max(0.)),
+        d.y.clamp((bounds.min.y - r.min.y).min(0.), (bounds.max.y - r.max.y).max(0.)),
+    )
+}
+
 /// `s` moved by `d`, or with Shift its right/bottom edge moved; unchanged if that would leave the
 /// screen or shrink it under 2 pixels (`d` is one pixel).
 fn nudge(s: Rect, d: Vec2, resize: bool, screen: Rect) -> Rect {
@@ -865,6 +886,8 @@ fn magnifier(p: &egui::Painter, tex: &TextureHandle, img: &RgbaImage, screen: Re
     p.text(label.left_center() + vec2(22., 0.), Align2::LEFT_CENTER, text, FontId::monospace(12.), Color32::WHITE);
 }
 
+/// Maps a selection in logical points (relative to the image's top-left) to a clamped pixel crop.
+/// `scale` is image pixels per point, so fractional scaling and native-resolution captures line up.
 pub fn to_pixels(a: Pos2, b: Pos2, scale: f32, [w, h]: [u32; 2]) -> Option<Crop> {
     let px = |v: f32, max: u32| ((v * scale).round().max(0.) as u32).min(max);
     let (x0, x1) = (px(a.x.min(b.x), w), px(a.x.max(b.x), w));
@@ -875,6 +898,21 @@ pub fn to_pixels(a: Pos2, b: Pos2, scale: f32, [w, h]: [u32; 2]) -> Option<Crop>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn next_number_never_collides_after_delete() {
+        let st = Style::default();
+        let marks = vec![Mark::Number(pos2(0., 0.), 1, st), Mark::Number(pos2(10., 0.), 3, st)];
+        assert_eq!(next_number(&[]), 1);
+        assert_eq!(next_number(&marks), 4);
+    }
+
+    #[test]
+    fn clamp_translate_keeps_rect_on_screen() {
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(100., 80.));
+        let r = Rect::from_min_size(pos2(10., 10.), vec2(20., 20.));
+        assert_eq!(r.translate(clamp_translate(r, vec2(-50., 200.), screen)), Rect::from_min_size(pos2(0., 60.), vec2(20., 20.)));
+    }
 
     #[test]
     fn undo_and_redo_walk_the_history() {
